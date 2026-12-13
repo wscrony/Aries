@@ -1,0 +1,198 @@
+import {capacity, logCapacity, operationState, pages} from './engine.js'
+
+const $=id=>document.getElementById(id)
+const tx=id=>id?'<span class="tx t'+id+'">T'+id+'</span>':'—'
+const none=text=>'<p class="no-entries">'+text+'</p>'
+const key=(id,content,style='',label='')=>'<button class="'+style+'" data-device="'+id+'"'+(label?' aria-label="'+label+'" title="'+label+'"':'')+'>'+content+'</button>'
+const badge=(p,active)=>'<span class="letter'+(active?' cached':'')+'">'+p+'</span>'
+const row=(id,style,label,html,r={})=>`<button class="line ${style}" data-device="${id}" aria-label="${label}"${r.lsn?' data-record="'+r.lsn+'"':''}${r.page?' data-pg="'+r.page+'"':''}>${html}</button>`
+const cols=names=>names.map(n=>'<span>'+n+'</span>').join('')
+const showStatus=s=>s==='Committing'?'Committed':s
+const all=(q,fn)=>document.querySelectorAll(q).forEach(fn)
+
+// Scroll within the log or workload only. An automatic step should never
+// move the entire document, especially on a small screen.
+function reveal(list,el){
+  if(!el)return
+  const top=el.offsetTop
+  if(top<list.scrollTop)list.scrollTop=top
+  else if(top+el.offsetHeight>list.scrollTop+list.clientHeight)
+    list.scrollTop=top+el.offsetHeight-list.clientHeight
+}
+
+function registers(f){
+  const pending=Object.values(f.work).sort((a,b)=>b-a)
+  const cp=f.log.find(r=>r.type==='END_CKPT')
+  $('ram-meta').innerHTML=key('buffer','flushedLSN <b>'+(f.phase===1?'—':f.log.at(-1)?.lsn||0)+'</b>')+
+    '<div class="linked">'+key('work','ToUndo'+(pending.length?'':' <b>∅</b>'))+
+    pending.map(n=>key('pending-'+n,n,'tag','Inspect ToUndo LSN '+n)).join('')+'</div>'
+  const saved=cp?'<span class="table-key">TT</span>'+Object.entries(cp.tt).map(([id,t])=>key('saved-tt-'+id,'T'+id+'·'+t.last,'tag','END_CKPT '+cp.lsn+' · Transaction table · T'+id+' lastLSN '+t.last)).join('')+
+    '<span class="table-key">DPT</span>'+Object.entries(cp.dpt).map(([p,n])=>key('saved-dpt-'+p,p+'·'+n,'tag','END_CKPT '+cp.lsn+' · Dirty page table · Page '+p+' recLSN '+n)).join(''):''
+  const pointer=f.master?'LSN '+f.master:cp?'Pending':f.log.some(r=>r.type==='BEGIN_CKPT')?'In progress':'Not set yet'
+  const start=cp?'END_CKPT <b>LSN '+cp.lsn+'</b>':f.log.length?'Scan from <b>LSN '+f.log[0].lsn+'</b>':'WAL empty'
+  $('disk-meta').innerHTML=key('master','Master record <b>'+pointer+'</b>',f.op==='publish'||f.op==='master'?'on':'')+
+    '<div class="linked">'+key(cp||!f.log.length?'snapshot':'lsn-'+f.log[0].lsn,start,f.op==='checkpoint'?'on':'')+saved+'</div>'
+}
+
+function record(f,r,ram){
+  const added=f.flushed?.includes(r.lsn)||f.generated?.includes(r.lsn)
+  const style='log-line'+(added?' added':r.lsn===f.lsn?' on':'')
+  const end=r.type==='END_CKPT'
+  const nt=end?Object.keys(r.tt).length:0,nd=end?Object.keys(r.dpt).length:0
+  const change=r.page?r.before+'<span class="arrow">→</span>'+r.after:'—'
+  const label='LSN '+r.lsn+', '+(r.tx?'T'+r.tx+' ':'')+r.type+(r.page?' page '+r.page+' from '+r.before+' to '+r.after:'')+
+    (end?', transaction table with '+nt+' entries and dirty page table with '+nd+' entries':', previous LSN '+(r.prev||'none'))+(ram?', in memory':', saved on disk')
+  const payload=end?
+    '<span class="checkpoint-data"><span>TT · '+nt+'</span><span>DPT · '+nd+'</span><i aria-hidden="true">›</i></span>':
+    '<span>'+(r.page||'—')+'</span><span>'+change+'</span><span>'+(r.prev||'—')+'</span>'
+  return row((ram?'buffered-':'lsn-')+r.lsn,style,label,
+    '<b>'+r.lsn+'</b><span>'+tx(r.tx)+'</span><span class="kind '+r.type+'">'+r.type+'</span>'+payload,r)
+}
+
+// Reuse the very same rows and handlers when showing both logs in full.
+const fields=['LSN','Tx','Type','Page','Change','prevLSN']
+export function logDetails(f){
+  function section(title,list,ram){
+    const empty=ram?(f.phase===1?'Cleared by the crash':'No pending records'):'No durable records yet'
+    return '<section class="device '+(ram?'memory':'disk')+'"><h3>'+title+' · '+list.length+(ram?' pending':' saved')+'</h3>'+
+      '<div class="col-head log-line">'+cols(fields)+'</div>'+
+      (list.map((r,i)=>(!ram&&i===f.cut?'<div class="restart-marker">After restart</div>':'')+record(f,r,ram)).join('')||none(empty))+'</section>'
+  }
+  return '<p>Select a record to follow its links. A crash discards only the records still in the log buffer.</p>'+
+    section('Log buffer',f.buffer,true)+section('WAL file',f.log,false)
+}
+
+function navigation(){
+  const list=$('wal')
+  const max=list.scrollHeight-list.clientHeight
+  $('browse').hidden=max<2
+  $('browse').firstElementChild.disabled=list.scrollTop<1
+  $('browse').lastElementChild.disabled=list.scrollTop>=max-1
+}
+
+function records(f,at){
+  const n=f.buffer.length
+  const meter='<i class="meter" aria-hidden="true">'+Array.from({length:logCapacity},(_,i)=>'<i class="'+(i<n?'used':'')+'"></i>').join('')+'</i>'
+  $('buffer-size').innerHTML=key('buffer',meter+(f.phase===1?'Cleared':n+' / '+logCapacity+' pending'),n?'pending':'')
+  $('wal-size').innerHTML=key('log',f.log.length+' saved','durable')
+  const lost=f.lost||[]
+  const empty=f.phase===1?(lost.length?'Lost in crash · LSN '+lost.join(', '):'Cleared by the crash'):f.flushed?'Saved LSN '+f.flushed.join(', ')+' to disk':'No pending records'
+  $('volatile-log').innerHTML=f.buffer.map(r=>record(f,r,true)).join('')||none(empty)
+  const list=$('wal'),old=list.scrollTop
+  list.innerHTML=f.log.map(r=>record(f,r,false)).join('')||none('No durable records yet')
+  list.scrollTop=at&&f.phase!==1?old:0
+  const target=list.querySelector('.added:last-child')||list.querySelector('.on')
+  reveal(list,target||(!at?list.lastElementChild:null))
+  navigation()
+}
+
+function copies(f){
+  $('frame-count').textContent=f.lru.length+' / '+capacity+' frames'
+  $('disk-count').textContent=pages.length+' pages'
+  function page(p,i,ram){
+    if(!p)return '<div class="line page-line free"><span>—</span><span>—</span><span>—</span><span>Free</span></div>'
+    const {value,lsn}=ram?f.memory[p]:f.disk[p]
+    const cached=!!f.memory[p],dirty=ram&&lsn!==f.disk[p].lsn
+    const state=ram?dirty?'Dirty':'Clean':cached?'Frame '+(f.slots.indexOf(p)+1):'—'
+    const label=(ram?'Frame '+(i+1):'Disk')+', page '+p+', value '+value+', pageLSN '+lsn+', '+(state==='—'?'disk only':state)
+    const selected=f.page===p||(!ram&&f.written?.includes(p))
+    return row('page-'+p,'page-line'+(selected?' on':''),label,
+      '<span>'+badge(p,cached)+'</span><b>'+value+'</b><span>'+lsn+'</span><span class="'+(ram?dirty?'dirty':'clean':'residency')+'">'+state+'</span>',{page:p})
+  }
+  $('frames').innerHTML=f.slots.map((p,i)=>page(p,i,true)).join('')
+  $('disk-pages').innerHTML=pages.map((p,i)=>page(p,i,false)).join('')
+}
+
+function recoveryTables(f){
+  const empty=f.phase===1?'Cleared':'No entries'
+  $('live-tx').innerHTML=Object.entries(f.tt).map(([id,t])=>row('tt-'+id,'tt-line'+(+id===f.tx?' on':''),
+    'T'+id+', '+showStatus(t.status)+', lastLSN '+t.last,
+    '<span>'+tx(id)+'</span><span class="status '+t.status+'">'+showStatus(t.status)+'</span><span>'+t.last+'</span>',
+    {lsn:t.last})).join('')||none(empty)
+  $('live-dirty').innerHTML=pages.filter(p=>f.dpt[p]).map(p=>row('dpt-'+p,'dirty-line'+(f.page===p?' on':''),
+    'Page '+p+', recLSN '+f.dpt[p],'<span>'+badge(p,!!f.memory[p])+'</span><span>'+f.dpt[p]+'</span>',
+    {lsn:f.dpt[p],page:p})).join('')||none(empty)
+}
+
+export function operationLabel(r){
+  if(r.op==='BEGIN_CKPT')return 'Begin checkpoint'
+  if(r.op==='END_CKPT')return 'End checkpoint'
+  if(r.op==='R')return 'Read '+r.page
+  if(r.op==='W')return 'Write '+r.page+' = '+r.after
+  return r.op==='C'?'Commit':'Abort'
+}
+export const transactionIds=ops=>[...new Set(ops.map(op=>op.tx).filter(Boolean))].sort()
+export function operationCells(ids,r,cls){
+  const title=operationLabel(r)
+  if(!r.tx)return '<span class="'+cls+' checkpoint-event" style="grid-column:span '+ids.length+'">'+title+'</span>'
+  return ids.map(id=>id===r.tx?'<span class="'+cls+' t'+id+'">'+title+'</span>':'<span></span>').join('')
+}
+function workload(f,at){
+  const ids=transactionIds(f.schedule)
+  $('workload').classList.toggle('with-checkpoint',f.schedule.some(op=>!op.tx))
+  $('workload').style.setProperty('--txs',Math.max(ids.length,1))
+  $('ops-count').textContent=f.schedule.length>9?f.schedule.length+' ops':''
+  $('event-head').innerHTML='<span>#</span>'+ids.map(tx).join('')+'<span>LSN</span>'
+  const list=$('events'),old=list.scrollTop
+  list.innerHTML=f.schedule.map((r,i)=>{
+    const op=operationLabel(r)
+    const state=operationState(f,i)
+    const current=f.event===i||(r.lsn&&f.lsn===r.lsn)
+    const label='Step '+(i+1)+', '+(r.tx?'T'+r.tx+' ':'')+op+(r.lsn?', LSN '+r.lsn+' '+state:', no log record')
+    const cells=operationCells(ids,r,'operation')
+    const record=r.lsn?'<span class="record-state" title="'+state+'">'+r.lsn+'</span>':'<span class="read-only">—</span>'
+    return row('event-'+i,'event-line '+state+(current?' on':''),label,'<span>'+(i+1)+'</span>'+cells+record,r)
+  }).join('')||none('No operations')
+  list.scrollTop=at?old:0
+  reveal(list,list.querySelector('.on'))
+}
+
+export function createBoard(activate,icon){
+  const board=$('board')
+  all('.log-head',el=>{
+    el.classList.add('col-head','log-line')
+    el.innerHTML=cols(fields)
+  })
+  all('.page-head',el=>{
+    el.classList.add('col-head','page-line')
+    el.innerHTML=cols(['Page','Value','pageLSN',el.closest('#ram')?'State':'Cache'])
+  })
+  $('browse').firstElementChild.innerHTML=icon('menu',17)
+  $('browse').lastElementChild.innerHTML=icon('menu',17)
+  $('wal').addEventListener('scroll',navigation)
+  new ResizeObserver(navigation).observe($('wal'))
+  $('open-log').innerHTML=icon('focus',16)
+  $('schedule').innerHTML=icon('timeline',20)+'Transaction schedule<span id="ops-count"></span>'+icon('focus',16)
+  board.addEventListener('click',e=>{
+    const control=e.target.closest('[data-device]')
+    if(control)activate(control.dataset.device)
+  })
+  // Pair an exact log number with the rows that reference it. Page rows
+  // instead show all appearances of the page across the two stores.
+  function highlight(target){
+    board.querySelectorAll('.related').forEach(el=>el.classList.remove('related'))
+    const el=target?.closest('.line')
+    if(!el)return
+    const {record,pg}=el.dataset
+    const query=record?'[data-record="'+record+'"]':pg?'[data-pg="'+pg+'"]':null
+    if(query)board.querySelectorAll(query).forEach(v=>{if(v!==el)v.classList.add('related')})
+    if(record&&pg)board.querySelectorAll('.page-line[data-pg="'+pg+'"]').forEach(v=>v.classList.add('related'))
+  }
+  board.addEventListener('pointerover',e=>highlight(e.target))
+  board.addEventListener('pointerleave',()=>highlight(null))
+  board.addEventListener('focusin',e=>highlight(e.target))
+  board.addEventListener('focusout',()=>highlight(null))
+  return {
+    show(f,at){
+      registers(f)
+      records(f,at)
+      copies(f)
+      recoveryTables(f)
+      workload(f,at)
+    },
+    scrollLog(direction){
+      const list=$('wal')
+      list.scrollTop+=direction*list.firstElementChild.offsetHeight
+    }
+  }
+}

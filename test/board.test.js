@@ -1,0 +1,61 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {setup,simulate,writeFrames,crashAgain,flushBuffer} from '../sim/engine.js'
+import {logDetails,transactionIds,operationCells} from '../sim/board.js'
+
+function entries(frame){
+  const html=logDetails(frame)
+  assert.equal(html.match(/<span>prevLSN<\/span>/g).length,2)
+  return Array.from(html.matchAll(/data-device="((?:lsn|buffered)-\d+)"/g),m=>m[1])
+}
+
+test('The expanded view keeps each record in exactly one log across a flush',()=>{
+  const [before,crash]=simulate(setup())
+  const disk=['lsn-10','lsn-20','lsn-30','lsn-40','lsn-50','lsn-60']
+  assert.deepEqual(entries(before),['buffered-70','buffered-80',...disk])
+  assert.deepEqual(entries(crash),disk)
+  assert.deepEqual(entries(flushBuffer(before)[0]),[...disk,'lsn-70','lsn-80'])
+})
+
+test('The full log keeps checkpoint and restart records accessible',()=>{
+  const trace=simulate(setup(1))
+  const end=trace.at(-1)
+  assert.equal(entries(end).length,end.log.length)
+  assert.match(logDetails(end),/BEGIN_CKPT.*END_CKPT.*After restart.*CLR/)
+})
+
+test('A crash reports only the records in its own buffer, including system records',()=>{
+  const trace=simulate(setup())
+  assert.deepEqual(trace[1].lost,[70,80])
+  assert.deepEqual(crashAgain(trace.at(-3),0)[1].lost,[])
+  const pending=writeFrames(setup(1)).find(f=>f.buffer.at(-1)?.type==='END_CKPT')
+  const crash=simulate({...pending,index:1,cutoff:pending.log.length})[1]
+  assert.deepEqual(crash.lost,pending.buffer.map(r=>r.lsn))
+  assert.ok(crash.lost.includes(80))
+})
+
+test('Checkpoint rows span transaction columns without adding a fictitious transaction',()=>{
+  const {schedule}=setup()
+  const ids=transactionIds(schedule)
+  assert.deepEqual(ids,[1,2])
+  const rows=schedule.filter(r=>!r.tx).map(r=>operationCells(ids,r,'operation'))
+  assert.equal(rows.length,2)
+  assert.match(rows[0],/span 2.*Begin checkpoint/)
+  assert.match(rows[1],/span 2.*End checkpoint/)
+})
+
+test('END_CKPT carries both table counts from the log buffer into the WAL and through a crash',()=>{
+  for(const [index,n,txs,pages] of [[0,50,2,3],[1,80,1,2]]){
+    const config=setup(index)
+    const staged=writeFrames(config).find(f=>f.buffer.at(-1)?.lsn===n)
+    const frames=[staged,...simulate(config)]
+    for(const f of frames){
+      const html=logDetails(f)
+      const id=(f===staged?'buffered-':'lsn-')+n
+      const row=html.split('data-device="'+id+'"')[1].split('</button>')[0]
+      assert.match(row,/END_CKPT/)
+      assert.ok(row.includes('TT · '+txs))
+      assert.ok(row.includes('DPT · '+pages))
+    }
+  }
+})

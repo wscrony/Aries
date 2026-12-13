@@ -1,0 +1,223 @@
+import {describe} from './steps.js'
+
+const $=id=>document.getElementById(id)
+const ns='http://www.w3.org/2000/svg'
+function svg(tag,attrs){
+  const el=document.createElementNS(ns,tag)
+  for(const [name,value] of Object.entries(attrs))el.setAttribute(name,value)
+  return el
+}
+const beat=i=>180+1250*i
+const soft='cubic-bezier(.2,.8,.3,1)'
+
+// Motion only illustrates the current snapshot. No animation callback changes
+// database state, so seeking or interrupting a step is always safe.
+export function createMotion(board){
+  const layer=$('motion-layer'),root=$('board'),guide=$('sequence')
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)')
+  const tracks=[]
+  let rate=1
+  function clear(){
+    for(const track of tracks)track.cancel()
+    tracks.length=0
+    layer.replaceChildren()
+    root.querySelectorAll('[data-cue]').forEach(el=>el.removeAttribute('data-cue'))
+  }
+  function animate(el,frames,delay,duration,easing='linear'){
+    if(reduced.matches)return
+    const anim=el.animate(frames,{delay,duration,easing,fill:'backwards'})
+    anim.playbackRate=rate
+    tracks.push(anim)
+  }
+  function relative(el){
+    const base=root.getBoundingClientRect(),rect=el.getBoundingClientRect()
+    return {x:rect.x-base.x,y:rect.y-base.y,w:rect.width,h:rect.height}
+  }
+  function place(el,box){
+    Object.assign(el.style,{left:box.x+'px',top:box.y+'px',height:box.h+'px',width:box.w+'px'})
+    layer.append(el)
+  }
+  function resolved(selector){
+    const el=root.querySelector(selector)
+    if(!el)return null
+    const list=el.closest('#wal,#events')
+    if(list){
+      const r=el.getBoundingClientRect(),v=list.getBoundingClientRect()
+      if(r.bottom>v.bottom+1||r.top<v.top-1)
+        return list.id==='wal'?$('wal-device').querySelector('.caption'):$('schedule')
+    }
+    return el
+  }
+
+  // Draw a moving value along a curve between two visible pieces of data.
+  // The path disappears after delivery so it never covers a table permanently.
+  function transfer(source,target,text,arrival){
+    if(!source||!target||source===target||reduced.matches)return
+    const a=relative(source),b=relative(target)
+    const dx=b.x+b.w/2-a.x-a.w/2,dy=b.y+b.h/2-a.y-a.h/2
+    const across=Math.abs(dx)>Math.abs(dy)*.8
+    const dir=Math.sign(dx)
+    const x1=a.x+a.w*(across?(.5+.31*dir):.5),y1=a.y+a.h/2
+    const x2=b.x+b.w*(across?(.5-.31*dir):.5),y2=b.y+b.h/2
+    if(Math.hypot(x1-x2,y1-y2)<45)return
+    const mx=(x1+x2)/2,my=(y1+y2)/2
+    const bend=across&&Math.abs(dy)<46?-48:0
+    const curve=across?[mx,y1+bend,mx,y2+bend]:[x1,my,x2,my]
+    const path='M'+x1+' '+y1+' C'+curve.join(' ')+' '+x2+' '+y2
+    const canvas=svg('svg',{class:'route',width:'100%',height:'100%'})
+    const back=svg('path',{d:path,fill:'none',stroke:'white','stroke-width':6})
+    const line=svg('path',{d:path,fill:'none',stroke:'currentColor','stroke-width':2.6,'stroke-linecap':'round'})
+    const token=svg('g',{}),w=22+text.length*8.3
+    const rect=svg('rect',{x:-w/2,y:-14,width:w,height:28,rx:8,fill:'currentColor',stroke:'white','stroke-width':1.6})
+    const label=svg('text',{'text-anchor':'middle',fill:'white',y:4.5})
+    label.textContent=text
+    token.append(rect,label)
+    canvas.append(back,line,token)
+    layer.append(canvas)
+    const length=line.getTotalLength()
+    const start=arrival-940
+    for(const stroke of [back,line]){
+      stroke.style.strokeDasharray=length
+      animate(stroke,[{strokeDashoffset:length},{strokeDashoffset:0}],start,940,'ease-in-out')
+    }
+    const points=Array.from({length:49},(_,i)=>{
+      const pt=line.getPointAtLength(length*i/48)
+      const x=Math.max(w/2,Math.min(root.clientWidth-w/2,pt.x))
+      return {transform:'translate('+x+'px,'+pt.y+'px)'}
+    })
+    animate(token,points,start,940,'ease-in-out')
+    animate(canvas,[{opacity:0},{opacity:1,offset:.09},{opacity:1,offset:.83},{opacity:0}],start,1120)
+  }
+
+  // On a crash or log flush, briefly overlay an inert picture of the previous
+  // rows. This also works on replay and reverse seeks, independent of DOM history.
+  function departing(f,prev,at){
+    if(!prev||reduced.matches||(!f.flushed&&f.op!=='crash'))return []
+    board.show(prev,at-1)
+    const ids=f.op==='crash'?['volatile-log','frames','live-tx','live-dirty']:['volatile-log']
+    return ids.map(id=>{
+      const copy=$(id).cloneNode(true)
+      copy.removeAttribute('id')
+      copy.className='departing'
+      copy.inert=true
+      copy.querySelectorAll('button').forEach(el=>{
+        for(const attr of [...el.attributes])if(attr.name!=='class')el.removeAttribute(attr.name)
+        el.classList.remove('on','added','related')
+      })
+      return {id,copy}
+    })
+  }
+  function disappear(f,clones){
+    for(const [i,{id,copy}] of clones.entries()){
+      const target=$(id),box=relative(target)
+      const crash=f.op==='crash'
+      const end=crash?650+i*100:800
+      if(!copy.children.length)continue
+      place(copy,box)
+      copy.style.height='auto'
+      animate(target,[{opacity:0},{opacity:1}],crash?end:beat(1),260)
+      animate(copy,[
+        {opacity:1,transform:'translateY(0)',background:'white'},
+        {opacity:1,offset:.53,background:crash?'#ffe3dc':'#d9f7e9',transform:'translateY(0)'},
+        {opacity:0,transform:'translateY('+(crash?'-10':'12')+'px)',background:'white'}
+      ],0,end+100)
+    }
+  }
+  function changeValue(cell,before,delay,extra=''){
+    if(!cell||String(before)===cell.textContent||reduced.matches)return
+    const old=document.createElement('span')
+    old.className='old-value '+extra
+    old.textContent=before
+    place(old,relative(cell))
+    animate(old,[{opacity:1,transform:'translateY(0)'},{opacity:0,transform:'translateY(-8px)'}],delay-140,160)
+    animate(cell,[{opacity:0,transform:'translateY(8px)'},{opacity:1,transform:'translateY(0)'}],delay,360,soft)
+  }
+  function reveal(el,delay){
+    if(el)animate(el,[{opacity:0},{opacity:1}],delay-160,320)
+  }
+  function changes(f,prev){
+    if(!prev||reduced.matches)return
+    const p=f.page,was=prev.memory[p],op=f.op
+    if(was&&p&&['apply','buffer','revert'].includes(op)){
+      const row=resolved('#frames [data-pg="'+p+'"]')
+      const when=beat(op==='revert'?1:2)
+      changeValue(row?.children[1],was.value,when)
+      changeValue(row?.children[2],was.lsn,when)
+      changeValue(row?.children[3],was.lsn===prev.disk[p].lsn?'Clean':'Dirty',when,'old-state')
+    }
+    if(op==='flush')for(const key of f.written||[]){
+      const row=resolved('#disk-pages [data-pg="'+key+'"]')
+      changeValue(row.children[1],prev.disk[key].value,beat(2))
+      changeValue(row.children[2],prev.disk[key].lsn,beat(2))
+      changeValue(resolved('#frames [data-pg="'+key+'"] > span:last-child'),'Dirty',beat(2),'old-state')
+    }
+    if(op==='load')reveal(resolved('#frames [data-pg="'+p+'"]'),beat(2))
+    if(op==='buffer')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(f.buffer.at(-1).type==='END_CKPT'?2:1))
+    if(op==='scan'||op==='checkpoint'&&f.phase===2){
+      for(const [id,t] of Object.entries(f.tt)){
+        const row=resolved('#live-tx [data-device="tt-'+id+'"]')
+        if(!prev.tt[id])reveal(row,beat(1))
+        else if(prev.tt[id].last!==t.last)changeValue(row.lastElementChild,prev.tt[id].last,beat(1))
+      }
+      for(const key of Object.keys(f.dpt))if(!prev.dpt[key])
+        reveal(resolved('#live-dirty [data-pg="'+key+'"]'),beat(2))
+    }
+    if(op==='publish'){
+      changeValue(resolved('#disk-meta [data-device="master"] b'),'Pending',beat(2),'old-pointer')
+    }
+    if(f.flushed){
+      const commit=f.log.find(r=>f.flushed.includes(r.lsn)&&r.type==='COMMIT')
+      if(commit)changeValue(resolved('#live-tx [data-device="tt-'+commit.tx+'"] .status'),'Pending',beat(2),'old-status')
+      changeValue(resolved('#ram-meta [data-device="buffer"] b'),prev.log.at(-1)?.lsn||0,beat(2),'old-register')
+    }
+    if(f.flushed||f.generated?.length){
+      const when=beat(f.flushed?1:op==='end'?0:2)
+      root.querySelectorAll('#wal .added').forEach((row,i)=>reveal(row,when+i*90))
+    }
+  }
+  function mark(target,i){
+    if(!target)return
+    if(!target.hasAttribute('data-cue'))target.dataset.cue=i+1
+    animate(target,[{'--arrived':0},{'--arrived':1}],beat(i)-140,180)
+    if(!target.parentElement.classList.contains('line')){
+      animate(target,[{backgroundColor:'transparent'},{backgroundColor:'var(--flash)',offset:.27},
+        {backgroundColor:'var(--cue-bg)'}],beat(i)-120,930)
+    }
+  }
+  function show(f,prev,at){
+    clear()
+    const cues=describe(f,prev)
+    const clones=departing(f,prev,at)
+    board.show(f,at)
+    guide.innerHTML=cues.map((c,i)=>'<li><i>'+(i+1)+'</i><span>'+c.label+'</span><strong>'+c.value+'</strong></li>').join('')
+    const targets=cues.map(c=>resolved(c.target))
+    disappear(f,clones)
+    changes(f,prev)
+    for(const [i,c] of cues.entries()){
+      const item=guide.children[i]
+      const t=beat(i)
+      mark(targets[i],i)
+      animate(item,[{opacity:.55,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],t-120,380,soft)
+      animate(item.firstElementChild,[{transform:'scale(.9)'},{transform:'scale(1.24)',offset:.45},{transform:'scale(1)'}],t-100,450,soft)
+      if(c.carry)transfer(targets[c.from],targets[i],c.carry,t)
+      c.copies?.forEach((label,source)=>transfer(targets[source],targets[i],label,t-(1-source)*460))
+    }
+  }
+  function finish(){
+    for(const a of tracks)a.finish()
+    layer.replaceChildren()
+  }
+  window.addEventListener('resize',finish)
+  for(const id of ['wal','events']){
+    const el=$(id)
+    el.addEventListener('wheel',finish,{passive:true})
+    el.addEventListener('touchmove',finish,{passive:true})
+  }
+  reduced.addEventListener('change',finish)
+  return {
+    show,finish,
+    speed(value){rate=value;for(const a of tracks)a.playbackRate=value},
+    pause(){for(const a of tracks)if(a.playState==='running')a.pause()},
+    resume(){for(const a of tracks)if(a.playState==='paused')a.play()}
+  }
+}

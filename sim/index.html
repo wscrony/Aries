@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ARIES · Recovery Simulator</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f5f7f9">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23058272' d='m1 9 15-8 15 8-15 8zM1 14l15 8 15-8v5l-15 8-15-8z'/%3E%3C/svg%3E">
+<style>/*style*/</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path fill="#0eaa92" d="M18 1 35 9.5 18 18 1 9.5z"/><path fill="#088575" d="M1 14 18 22.5 35 14v5L18 27.5 1 19z"/><path fill="#09584f" d="M1 23 18 31.5 35 23v4L18 35.5 1 27z"/></svg>ARIES</div>
+  <h1>Recovery simulator<small>Developed by Wook-Shin Han &amp; Codex</small></h1>
+  <button id="mohan" aria-label="C. Mohan, main inventor of ARIES" title="About C. Mohan and the ARIES paper">
+    <img id="portrait" src="MOHAN_PORTRAIT" alt="C. Mohan"><span>C. Mohan<small>Main inventor of ARIES</small></span>
+  </button>
+  <div class="spacer"></div>
+  <button id="scenario" class="border"></button>
+  <button id="settings" class="border" aria-label="Experiment with disk writes and crash point" title="Change crash point and disk writes"></button>
+  <button id="details" class="border" aria-label="Inspect all data" title="Inspect all data"></button>
+  <button id="guide" aria-label="Guide" title="Guide and keyboard shortcuts"></button>
+</header>
+<main>
+  <div id="toolbar">
+    <nav id="phases" aria-label="Jump to a phase"></nav>
+    <div class="actions" id="choices">
+      <button id="watch" title="Watch writes before the crash"></button>
+      <button class="border" id="flush-log" hidden>Flush log</button>
+      <button class="border" id="recrash"></button>
+    </div>
+  </div>
+  <section id="board" aria-label="Database state">
+    <section id="ram" class="bank memory" aria-label="Volatile memory">
+      <div class="band">
+        <h2><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg>Memory</h2>
+        <span class="safety">Cleared on crash</span>
+        <div class="registers" id="ram-meta"></div>
+      </div>
+      <section class="device records" id="buffer-device">
+        <div class="caption"><h3><button data-device="buffer">Log buffer</button></h3><span id="buffer-size"></span></div>
+        <div class="log-head" aria-hidden="true"></div>
+        <div class="entries" id="volatile-log"></div>
+      </section>
+      <section class="device pool" id="pool-device">
+        <div class="caption"><h3><button data-device="memory">Buffer pool</button></h3><button data-device="memory" id="frame-count"></button></div>
+        <div class="page-head" aria-hidden="true"></div>
+        <div class="entries" id="frames"></div>
+      </section>
+      <div class="recovery-tables">
+        <section class="device" id="live-tt">
+          <div class="caption"><h3><button data-device="tt">Transaction table</button></h3></div>
+          <div class="col-head tt-line"><span>Tx</span><span>Status</span><span>lastLSN</span></div>
+          <div class="entries" id="live-tx"></div>
+        </section>
+        <section class="device" id="live-dpt">
+          <div class="caption"><h3><button data-device="dpt">Dirty page table</button></h3></div>
+          <div class="col-head dirty-line"><span>Page</span><span>recLSN</span></div>
+          <div class="entries" id="live-dirty"></div>
+        </section>
+      </div>
+    </section>
+    <section id="storage" class="bank disk" aria-label="Persistent disk">
+      <div class="band">
+        <h2><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8.5" ry="3.1"/><path d="M3.5 5v14c0 4.1 17 4.1 17 0V5m-17 7c0 4.1 17 4.1 17 0"/></svg>Disk</h2>
+        <span class="safety">Survives a crash</span>
+        <div class="registers" id="disk-meta"></div>
+      </div>
+      <section class="device records" id="wal-device">
+        <div class="caption"><h3><button data-device="log" title="Open the full write-ahead log">WAL file</button></h3><span id="wal-size"></span>
+          <div id="browse" hidden>
+            <button data-device="older" title="Earlier records ([)" aria-label="Earlier records"></button>
+            <button data-device="newer" title="Later records (])" aria-label="Later records"></button>
+          </div>
+          <button id="open-log" data-device="log" title="Expand write-ahead log" aria-label="Expand write-ahead log"></button>
+        </div>
+        <div class="log-head" aria-hidden="true"></div>
+        <div class="entries" id="wal" tabindex="0" role="region" aria-label="Durable log records"></div>
+      </section>
+      <section class="device pool" id="disk-device">
+        <div class="caption"><h3><button data-device="disk">Data pages</button></h3><button data-device="disk" id="disk-count"></button></div>
+        <div class="page-head" aria-hidden="true"></div>
+        <div class="entries" id="disk-pages"></div>
+      </section>
+    </section>
+    <section class="bank" id="workload" aria-label="Workload replay">
+      <div class="band"><h2><button id="schedule" title="Open full transaction schedule (S)"></button></h2></div>
+      <div class="device">
+        <div class="col-head" id="event-head"></div>
+        <div class="entries" id="events" tabindex="0" role="region" aria-label="Replay a transaction operation"></div>
+      </div>
+    </section>
+    <div id="motion-layer" aria-hidden="true"></div>
+  </section>
+</main>
+<footer>
+   <article id="explain" aria-live="polite">
+     <div id="narration">
+     <div class="headline"><h2 id="title"></h2><span id="phase"></span><button aria-expanded="false" aria-controls="why detail" id="read-step">Explain</button></div>
+     <p id="why"></p>
+     <p id="detail"></p>
+     </div>
+     <ol id="sequence" aria-label="Follow this step"></ol>
+   </article>
+   <div id="playback">
+     <div id="transport">
+       <button id="reset" class="icon" aria-label="Restart" title="Restart (Home)"></button>
+       <button id="prev" class="icon" aria-label="Previous step" title="Previous step (Left arrow)"></button>
+       <button id="play" class="primary" title="Play or pause (Space)"></button>
+       <button id="next" class="icon" aria-label="Next step" title="Next step (Right arrow)"></button>
+       <label class="speed"><select id="speed" aria-label="Playback speed">
+         <option value=".5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="4">4×</option>
+       </select></label>
+       <button id="repeat" class="border" aria-label="Replay this step" title="Replay this step (R)"></button>
+     </div>
+     <div class="scrubber">
+       <div id="rail"></div><div id="ticks"></div>
+       <input id="seek" type="range" min="0" max="20" value="0" step="1" aria-label="Recovery timeline">
+     </div>
+     <span id="counter"></span>
+   </div>
+</footer>
+<dialog id="directory" aria-label="Inspect all data">
+ <div class="top"><h2>Recovery state</h2><button class="icon" aria-label="Close" id="hide-directory"></button></div>
+ <aside aria-label="Recovery state">
+   <div id="registers"></div>
+   <section id="log-panel">
+     <div class="panel-title"><h2></h2><span class="persistent">Durable</span></div>
+     <div id="log-scroll"><table><thead><tr><th>LSN</th><th>TX</th><th>Type</th><th>Change</th></tr></thead><tbody id="log"></tbody></table></div>
+   </section>
+   <section id="tt-panel">
+     <div class="panel-title"><h2></h2></div>
+     <div class="data"><table><thead><tr><th>TX</th><th>Status</th><th>lastLSN</th></tr></thead><tbody id="tx"></tbody></table></div>
+     <div id="queue"></div>
+   </section>
+   <section id="dpt-panel">
+     <div class="panel-title"><h2></h2></div>
+     <div class="data"><table><thead><tr><th>Page</th><th>recLSN</th></tr></thead><tbody id="dirty"></tbody></table></div>
+   </section>
+ </aside>
+</dialog>
+<dialog id="dialog" aria-labelledby="modal-title"></dialog>
+<script>/*script*/</script>
+<!-- THIRD_PARTY_LICENSES -->
+</body></html>

@@ -1,0 +1,322 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {scenarios,pages,records,simulate,setup,writeFrames,crashAgain,base,readPage,capacity,operationState,flushBuffer,logCapacity} from '../sim/engine.js'
+
+// Independent oracle for the examples' exclusive writes. A durable COMMIT
+// means the last UPDATE by that transaction must survive.
+function expected(log) {
+  const commits=new Set(log.filter(r=>r.type==='COMMIT').map(r=>r.tx))
+  const values={...base}
+  for(const r of log)if(r.type==='UPDATE'&&commits.has(r.tx))values[r.page]=r.after
+  return values
+}
+function combinations(options){
+  return Object.entries(options).reduce((xs,[p,versions])=>
+    xs.flatMap(x=>versions.map(v=>({...x,[p]:v}))),[{}])
+}
+function verifyPool(f){
+  assert.deepEqual(Object.keys(f.disk),pages)
+  assert.ok(f.buffer.length<=logCapacity)
+  const all=[...f.log,...f.buffer]
+  for(let i=1;i<all.length;i++)assert.ok(all[i].lsn>all[i-1].lsn)
+  assert.equal(f.slots.length,capacity)
+  const resident=Object.keys(f.memory).sort()
+  assert.deepEqual(f.slots.filter(Boolean).sort(),resident)
+  assert.deepEqual([...f.lru].sort(),resident)
+  for(const p of resident){
+    assert.ok(f.disk[p]&&f.disk[p]!==f.memory[p])
+    assert.ok(f.memory[p].lsn>=f.disk[p].lsn)
+    if(f.memory[p].lsn===f.disk[p].lsn)assert.equal(f.memory[p].value,f.disk[p].value)
+  }
+  for(const version of Object.values(f.disk))assert.ok(version.lsn<=(f.log.at(-1)?.lsn||0))
+}
+function verify(trace,wanted){
+  trace.forEach(verifyPool)
+  const done=trace.at(-2),saved=trace.at(-1)
+  assert.equal(done.op,'complete')
+  assert.deepEqual(done.tt,{})
+  assert.deepEqual(done.work,{})
+  assert.deepEqual(saved.dpt,{})
+  for(const p of pages){
+    assert.equal((done.memory[p]||done.disk[p]).value,wanted[p])
+    assert.equal(saved.disk[p].value,wanted[p])
+  }
+  const undone=new Set()
+  for(const r of saved.log)if(r.type==='CLR'){
+    assert.ok(!undone.has(r.undo),'an edit was reversed twice')
+    undone.add(r.undo)
+    const source=saved.log.find(rec=>rec.lsn===r.undo)
+    assert.equal(source.type,'UPDATE')
+    assert.equal(r.after,source.before)
+    assert.equal(r.next,source.prev)
+  }
+}
+
+test('The introductory trace distinguishes volatile, durable and reconstructed state',()=>{
+  const f=simulate(setup())
+  assert.deepEqual(f[0].dpt,{A:10,C:40})
+  assert.deepEqual(f[1].memory,{})
+  assert.deepEqual(f[0].disk,f[1].disk)
+  assert.deepEqual(f.find(s=>s.op==='classify').dpt,{A:10,B:20,C:40})
+  assert.deepEqual(f.filter(s=>s.op==='apply').map(s=>s.lsn),[10,40])
+  assert.deepEqual(f.filter(s=>s.op==='skip').map(s=>s.lsn),[20])
+  assert.deepEqual(f.filter(s=>s.op==='revert').map(s=>s.lsn),[40,20])
+  assert.equal(f.at(-2).disk.A.value,100)
+  assert.equal(f.at(-2).memory.A.value,150)
+  verify(f,{...base,A:150})
+})
+
+test('A checkpoint can point back to earlier writes and skip a clean version without reading it',()=>{
+  const f=simulate(setup(1))
+  assert.equal(f[2].lsn,60)
+  assert.equal(f.find(s=>s.op==='begin-redo').lsn,20)
+  const skip=f.find(s=>s.op==='skip'&&s.lsn===30)
+  assert.equal(skip.memory.C,undefined)
+  assert.equal(skip.dpt.C,70)
+})
+test('After an interrupted rollback, an old CLR is replayed and followed rather than undone',()=>{
+  const f=simulate(setup(2))
+  assert.equal(f.find(s=>s.op==='apply'&&s.lsn===70).memory.C.value,300)
+  assert.deepEqual(f.find(s=>s.op==='follow'&&s.lsn===70).work,{2:20,3:40})
+  assert.deepEqual(f.filter(s=>s.op==='revert').map(s=>s.lsn),[40,20])
+})
+for(const [index,example] of scenarios.entries()){
+  test(example.name+' recovers every allowed disk version at each crash point',()=>{
+    for(let i=1;i<=records(index).length;i++){
+      const max=i===example.rows.length?example.pending||0:0
+      for(let held=0;held<=max;held++){
+        const {options}=setup(index,i,undefined,held)
+        for(const versions of combinations(options)){
+          const config=setup(index,i,versions,held), original=structuredClone(config)
+          const result=simulate(config)
+          verify(result,expected(config.log))
+          const writes=writeFrames(config)
+          const end=writes.at(-1)
+          for(const step of writes.filter(f=>f.op==='checkpoint')){
+            const snapshot=step.log.at(-1)
+            assert.deepEqual(snapshot.tt,step.tt)
+            assert.deepEqual(snapshot.dpt,step.dpt)
+          }
+          for(const k of ['log','memory','disk','tt','dpt','slots','lru','buffer','count','schedule'])assert.deepEqual(end[k],original[k])
+          assert.deepEqual(original,config)
+          writes.forEach(verifyPool)
+        }
+      }
+    }
+  })
+  test(example.name+' survives a second crash at every recovery step',()=>{
+    const config=setup(index)
+    const frames=simulate(config)
+    for(const f of frames.slice(2)){
+      const second=crashAgain(f,index)
+      assert.deepEqual(second[1].disk,f.disk)
+      assert.deepEqual(second[1].log,f.log)
+      verify(second,expected(config.log))
+    }
+  })
+  test(example.name+' can crash between logging and a page write',()=>{
+    for(const f of writeFrames(setup(index)).slice(1)){
+      verify(simulate({...f,index,cutoff:f.log.length}),expected(f.log))
+    }
+  })
+}
+
+test('A master record is published only after the completed checkpoint reaches disk',()=>{
+  const writes=writeFrames(setup(1))
+  const end=writes.find(f=>f.op==='checkpoint'),published=writes.find(f=>f.op==='publish')
+  assert.equal(end.master,null)
+  assert.equal(end.log.at(-1).type,'END_CKPT')
+  assert.deepEqual(end.log.at(-1).tt,end.tt)
+  assert.deepEqual(end.log.at(-1).dpt,end.dpt)
+  assert.equal(published.master,60)
+  assert.deepEqual(published.log,end.log)
+  for(const f of [end,published]){
+    const restart=simulate({...f,index:1,cutoff:f.log.length})
+    assert.equal(restart[1].master,f.master)
+    assert.equal(restart[2].lsn,f===end?10:60)
+    verify(restart,expected(f.log))
+  }
+})
+test('Analysis merges updates made during a checkpoint and keeps historical copies independent',()=>{
+  const frames=simulate(setup(1))
+  const snap=frames[0].log.find(r=>r.type==='END_CKPT')
+  assert.equal(snap.begin,60)
+  assert.equal(snap.tt[2].last,70)
+  assert.deepEqual(snap.dpt,{A:20,C:70})
+  assert.equal(frames[0].tt[2].last,100)
+  assert.deepEqual(frames[1].tt,{})
+  assert.deepEqual(frames[3].dpt,{C:70})
+  assert.deepEqual(frames[4].dpt,{C:70,A:20})
+  assert.deepEqual(frames.at(-1).log.find(r=>r.lsn===80),snap)
+})
+test('A buffered commit disappears on crash and its effects are rolled back',()=>{
+  const pending=writeFrames(setup()).find(f=>f.buffer[0]?.type==='COMMIT')
+  assert.equal(pending.log.at(-1).lsn,50)
+  assert.equal(pending.buffer[0].lsn,60)
+  const restart=simulate({...pending,index:0,cutoff:pending.log.length})
+  assert.deepEqual(restart[1].buffer,[])
+  assert.equal(restart[1].log.at(-1).lsn,50)
+  verify(restart,base)
+})
+test('Every displayed table and ToUndo number has a corresponding record',()=>{
+  for(const [i] of scenarios.entries()){
+    const config=setup(i)
+    for(const f of [...writeFrames(config),...simulate(config)]){
+      const records=[...f.log,...f.buffer]
+      for(const [tx,t] of Object.entries(f.tt))
+        assert.ok(records.some(r=>r.lsn===t.last&&r.tx===+tx))
+      for(const [p,rec] of Object.entries(f.dpt))
+        assert.ok(records.some(r=>r.page===p&&r.lsn===rec))
+      for(const [tx,n] of Object.entries(f.work))
+        assert.ok(f.log.some(r=>r.lsn===n&&r.tx===+tx))
+      if(f.master)assert.ok(f.log.some(r=>r.type==='BEGIN_CKPT'&&r.lsn===f.master))
+    }
+  }
+})
+
+test('Disk keeps every page while a clean frame changes identity',()=>{
+  const frames=writeFrames(setup(3))
+  assert.deepEqual(frames[0].memory,{})
+  assert.deepEqual(frames[0].slots,[null,null,null])
+  const replace=frames.find(f=>f.evicted)
+  assert.equal(replace.evicted,'B')
+  assert.deepEqual(replace.slots,['F','D','E'])
+  assert.equal(replace.memory.B,undefined)
+  assert.deepEqual(replace.disk.B,{value:200,lsn:0})
+  assert.deepEqual(replace.memory.F,replace.disk.F)
+})
+test('A dirty victim reaches disk before reuse, including a crash between the two operations',()=>{
+  const before=simulate(setup())[0]
+  const [flush,load]=readPage(before,'D')
+  assert.equal(before.disk.A.value,100)
+  assert.deepEqual(flush.disk.A,{value:150,lsn:10})
+  assert.equal(flush.memory.A.value,150)
+  assert.equal(flush.dpt.A,undefined)
+  assert.deepEqual(load.slots,['D','B','C'])
+  assert.equal(load.memory.A,undefined)
+  assert.deepEqual(load.disk.A,flush.disk.A)
+  for(const f of [flush,load]){
+    assert.deepEqual(f.log,before.log)
+    const restart=simulate({...f,index:0,cutoff:f.log.length})
+    assert.deepEqual(restart[1].slots,[null,null,null])
+    verify(restart,expected(before.log))
+    assert.ok(restart.some(step=>step.op==='skip'&&step.lsn===10))
+  }
+})
+test('A cache hit updates recency without writing disk or the log',()=>{
+  const before=simulate(setup())[0]
+  const [hit]=readPage(before,'A')
+  assert.equal(hit.op,'hit')
+  assert.deepEqual(hit.lru,['B','C','A'])
+  const events=readPage(hit,'E')
+  assert.equal(events.length,1)
+  assert.deepEqual(events[0].slots,['A','E','C'])
+  assert.deepEqual(events[0].disk,before.disk)
+  assert.deepEqual(events[0].log,before.log)
+})
+test('Repeated cache misses and evictions preserve committed outcomes in every scenario',()=>{
+  for(const [index] of scenarios.entries()){
+    let f=simulate(setup(index))[0]
+    const wanted=expected(f.log)
+    for(const p of 'EFDBCDAFEBC'){
+      const steps=readPage(f,p)
+      steps.forEach(verifyPool)
+      f=steps.at(-1)
+      verify(simulate({...f,index,cutoff:f.log.length}),wanted)
+    }
+  }
+})
+
+test('Two buffered entries are lost together and cannot alias restart records',()=>{
+  const trace=simulate(setup())
+  const [before,crash]=trace
+  assert.deepEqual(before.buffer.map(r=>r.lsn),[70,80])
+  assert.equal(before.tt[2].status,'Pending')
+  assert.equal(before.memory.C.value,370)
+  assert.equal(before.log.at(-1).lsn,60)
+  assert.deepEqual(crash.buffer,[])
+  assert.deepEqual(crash.log,before.log)
+  for(const f of trace.slice(1)){
+    assert.equal(operationState(f,9),'Lost')
+    assert.equal(operationState(f,10),'Lost')
+  }
+  verify(trace,{...base,A:150})
+})
+test('A batch flush commits T2 without writing its data pages',()=>{
+  const before=simulate(setup())[0]
+  const [flushed]=flushBuffer(before)
+  assert.equal(before.buffer.length,2)
+  assert.deepEqual(flushed.flushed,[70,80])
+  assert.deepEqual(flushed.disk,before.disk)
+  assert.deepEqual(flushed.memory,before.memory)
+  assert.deepEqual(flushed.buffer,[])
+  assert.equal(flushed.tt[2].status,'Committing')
+  assert.equal(operationState(flushed,10),'Durable')
+  const result=simulate({...flushed,index:0,cutoff:8})
+  verify(result,{...base,A:150,B:260,C:370})
+  assert.ok(!result.some(s=>s.op==='revert'))
+})
+test('A page eviction forces only the WAL through that page, leaving COMMIT pending',()=>{
+  let f=simulate(setup())[0]
+  for(const p of ['A','B'])f=readPage(f,p).at(-1)
+  const events=readPage(f,'F')
+  assert.deepEqual(events.map(e=>e.op),['log-flush','flush','load'])
+  assert.deepEqual(events[0].flushed,[70])
+  assert.equal(events[1].disk.C.value,370)
+  for(const e of events){
+    verifyPool(e)
+    assert.deepEqual(e.buffer.map(r=>r.lsn),[80])
+    verify(simulate({...e,index:0,cutoff:7}),{...base,A:150})
+  }
+})
+test('Every schedule cell maps to one operation and reads generate no log records',()=>{
+  for(const [i] of scenarios.entries()){
+    const config=setup(i)
+    const trace=writeFrames(config)
+    assert.deepEqual(trace.filter(f=>f.event!==undefined).map(f=>f.event),config.schedule.map((_,i)=>i))
+    for(const [n,f] of trace.entries()){
+      if(f.event===undefined)continue
+      const event=f.schedule[f.event]
+      assert.equal(f.count,f.event+1)
+      assert.equal(f.tx,event.tx)
+      if(event.op==='R'){
+        assert.deepEqual(f.log,trace[n-1].log)
+        assert.deepEqual(f.buffer,trace[n-1].buffer)
+        assert.equal(operationState(f,f.event),'Read')
+        assert.equal(f.page,event.page)
+      }else{
+        assert.equal(f.buffer.at(-1).lsn,event.lsn)
+        assert.equal(operationState(f,f.event),'Buffered')
+      }
+    }
+  }
+})
+
+test('Basic recovery publishes a fuzzy checkpoint between updates and keeps its snapshot at restart',()=>{
+  const c=setup()
+  const frames=writeFrames(c)
+  const saved=frames.find(f=>f.op==='checkpoint')
+  const publication=frames.findIndex(f=>f.op==='publish')
+  const cp=saved.log.at(-1)
+  assert.deepEqual(c.schedule.map(r=>r.lsn||r.op),['R',10,'R',20,30,'R',40,50,60,70,80])
+  assert.equal(cp.prev,0)
+  assert.deepEqual([cp.type,cp.begin,cp.lsn],['END_CKPT',30,50])
+  assert.deepEqual(cp.tt,{1:{status:'Running',last:10},2:{status:'Running',last:40}})
+  assert.deepEqual(cp.dpt,{A:10,B:20,C:40})
+  assert.deepEqual(saved.tt,cp.tt)
+  assert.deepEqual(saved.dpt,cp.dpt)
+  assert.equal(saved.disk.B.lsn,0)
+  assert.equal(c.disk.B.lsn,20)
+  assert.equal(frames[publication-1],saved)
+  assert.ok(frames.slice(0,publication).every(f=>f.master===null))
+  assert.ok(frames.slice(publication).every(f=>f.master===30))
+  assert.equal(simulate({...saved,index:0,cutoff:saved.log.length})[2].lsn,10)
+  const trace=simulate(c)
+  assert.ok(trace.every(f=>f.master===30))
+  assert.equal(trace[2].lsn,30)
+  assert.deepEqual(trace[3].dpt,{C:40})
+  assert.deepEqual(trace[4].dpt,cp.dpt)
+  assert.deepEqual(trace[4].tt,cp.tt)
+  assert.equal(trace.find(f=>f.op==='begin-redo').lsn,10)
+  assert.deepEqual(trace.at(-1).log.find(r=>r.lsn===50),cp)
+})

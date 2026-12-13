@@ -1,0 +1,165 @@
+// A cue names an actual table row or heading. Only draw a transfer when a
+// value is copied or a pointer is followed. Other cues are observations.
+const cue=(label,value,target,carry='',from=0)=>({label,value:String(value),target,carry,from})
+const wal=n=>'#wal [data-record="'+n+'"]'
+const buffered=n=>'#volatile-log [data-record="'+n+'"]'
+const memory=p=>'#frames [data-pg="'+p+'"]'
+const disk=p=>'#disk-pages [data-pg="'+p+'"]'
+const tx=id=>'#live-tx [data-device="tt-'+id+'"]'
+const dirty=p=>'#live-dirty [data-pg="'+p+'"]'
+const master='#disk-meta [data-device="master"]'
+const work='#ram-meta [data-device="work"]'
+const flushed='#ram-meta [data-device="buffer"]'
+const tt='#live-tt .caption',dpt='#live-dpt .caption',file='#wal-device .caption'
+const buffer='#buffer-device .caption',pool='#pool-device .caption',stored='#disk-device .caption'
+const lsn=n=>'LSN '+n
+const names=ids=>ids.map(id=>'T'+id).join(', ')
+const list=a=>a.join(', ')||'Empty'
+const count=(n,unit)=>n+' '+unit+(n===1?'':'s')
+const commit=r=>r.type==='COMMIT'
+const logged=r=>r.tx?'T'+r.tx+' '+r.type:r.type
+const readMaster=f=>cue('Read master',f.master?lsn(f.master):'No pointer',master)
+
+export function describe(f,previous){
+  const {op,page:p,tx:id,lsn:n,log,tt:live,dpt:pages}=f
+  const r=log.find(x=>x.lsn===n)||f.buffer.find(x=>x.lsn===n)
+  const last=log.at(-1)?.lsn||0
+  const writes=f.written||[]
+  const cp=log.find(x=>x.type==='END_CKPT')
+  const event=f.event!==undefined?'#events [data-device="event-'+f.event+'"]':p?disk(p):tt
+  const fromLog=()=>cue('Read '+lsn(n),logged(r),wal(n))
+  const queue=Object.values(f.work).sort((a,b)=>b-a)
+  const active=Object.keys(live)
+  const classify=()=>cue('Unfinished',names(active)||'None',active.length===1?tx(active[0]):'#live-tx')
+  const onDisk=()=>cue('Saved WAL',last?'Through '+last:'Empty',last?wal(last):file)
+
+  if(f.flushed?.length){
+    const saved=f.flushed
+    if(op==='checkpoint')return [
+      cue('Flush in order',list(saved),buffer),
+      cue('WAL · END_CKPT',lsn(cp.lsn),wal(cp.lsn),'TT + DPT'),
+      cue('Next','Set master',master)
+    ]
+    return [
+      cue('Flush in order',list(saved),buffer),
+      cue('Append to WAL',count(saved.length,'record'),wal(last),'LSN '+list(saved)),
+      cue('flushedLSN', (previous?.log.at(-1)?.lsn||0)+' → '+last,flushed,lsn(last),1)
+    ]
+  }
+  switch(op){
+    case 'before': {
+      const pending=f.buffer.find(commit)
+      if(pending){
+        const safe=log.find(commit)
+        if(f.master&&safe)return [readMaster(f),
+          cue('T'+safe.tx+' committed',lsn(safe.lsn),wal(safe.lsn)),
+          cue('T'+pending.tx+' pending',lsn(pending.lsn),buffered(pending.lsn))]
+        return [safe?cue('Saved commit','T'+safe.tx+' · '+lsn(safe.lsn),wal(safe.lsn)):onDisk(),
+          cue('In memory','T'+pending.tx+' · '+lsn(pending.lsn),buffered(pending.lsn)),
+          cue('At risk','T'+pending.tx+' pending',tx(pending.tx))]
+      }
+      if(f.master)return [readMaster(f),cue('BEGIN_CKPT',lsn(f.master),wal(f.master),lsn(f.master)),
+        cue('Saved tables',lsn(cp.lsn),wal(cp.lsn))]
+      return [onDisk(),cue('In memory',count(f.buffer.length,'record'),buffer),
+        cue('Cached pages',list(f.slots.filter(Boolean)),pool)]
+    }
+    case 'initial':return [cue('On disk','6 pages',stored),cue('Buffer pool','3 free frames',pool),cue('Next','Read schedule','#schedule')]
+    case 'restart':return [onDisk(),cue('Crash again','Clear memory','#ram .band h2')]
+    case 'crash':return [
+      cue('Memory lost',f.lost.length?'LSN '+list(f.lost):'Cache cleared','#ram .band h2'),
+      cue('Disk survives',count(log.length,'record'),file),
+      cue('Scan from',log.length?lsn(f.master||log[0].lsn):'Empty WAL',master)]
+    case 'master':
+      return [readMaster(f),
+        cue(f.master?'BEGIN_CKPT':'First record',n?lsn(n):'No records',n?wal(n):file,n?lsn(n):''),
+        cue('Analysis',n?'Scan forward':'No changes',tt)]
+    case 'publish':
+      return [cue('END on disk',lsn(cp.lsn),wal(cp.lsn)),cue('Find BEGIN',lsn(n),wal(n),lsn(n)),
+        cue('Set master',lsn(n),master,lsn(n),1)]
+    case 'checkpoint':
+      return [cue('Read snapshot',lsn(cp.lsn),wal(cp.lsn)),
+        cue('Merge table',names(Object.keys(cp.tt)),tt,'Transactions'),
+        cue('Keep earliest',lsn(Math.min(...Object.values(pages))),dpt,'Dirty pages')]
+    case 'scan': {
+      if(!id)return [fromLog(),cue('Keep scanning','Find END',file)]
+      if(!p)return [fromLog(),cue('T'+id,r.type==='COMMIT'?'Committed':r.type==='END'?'Closed':'Aborting',
+        live[id]?tx(id):tt,lsn(n))]
+      return [fromLog(),cue('Track T'+id,'lastLSN '+live[id].last,tx(id),lsn(n)),
+        cue('Page '+p,'recLSN '+pages[p],dirty(p),pages[p]===n?lsn(n):'')]
+    }
+    case 'classify': {
+      const closed=log.filter(x=>f.generated.includes(x.lsn)&&x.type==='END').map(x=>x.tx)
+      return [cue('Close winners',names(closed)||'None',tt),classify(),
+        cue('Append to WAL',count(f.generated.length,'record'),f.generated.length?wal(last):file,
+          [...new Set(log.filter(x=>f.generated.includes(x.lsn)).map(x=>x.type))].join(' / '),1)]
+    }
+    case 'begin-redo':
+      if(!n)return [cue('Dirty pages','None',dpt),cue('Redo','Skip scan',file)]
+      return [cue('Check recLSN',list(Object.values(pages)),dpt),
+        cue('Find minimum',lsn(n),dirty(Object.keys(pages).find(k=>pages[k]===n))),
+        cue('Start Redo',lsn(n),wal(n),lsn(n),1)]
+    case 'load': {
+      const value=f.disk[p].value
+      const first=f.phase===0?
+        cue(f.evicted?'Evict '+f.evicted:'Read request','Page '+p,f.evicted?pool:event):
+        cue('Check '+lsn(n),'Page '+p,wal(n))
+      return [first,cue('Read disk',p+' = '+value,disk(p)),
+        cue('Fill frame '+(f.slots.indexOf(p)+1),p+' = '+value,memory(p),p+' = '+value,1)]
+    }
+    case 'hit':return [cue('Read request','Page '+p,event),cue('Cache hit',p+' = '+f.memory[p].value,memory(p)),cue('Disk reads','0',stored)]
+    case 'buffer': {
+      const staged=cue('Log buffer',lsn(n),buffered(n),lsn(n))
+      if(p)return [cue(r.type==='CLR'?'Rollback':'T'+id+' writes','Page '+p,r.type==='CLR'?tx(id):event),staged,
+        cue('In memory',r.before+' → '+r.after,memory(p),p+' = '+r.after,1)]
+      if(r.type==='END_CKPT')return [
+        cue('Copy TT',count(Object.keys(r.tt).length,'row'),tt),
+        cue('Copy DPT',count(Object.keys(r.dpt).length,'row'),dpt),
+        {...cue('END_CKPT',lsn(n),buffered(n)),copies:['TT','DPT']}
+      ]
+      if(!id)return [cue('Checkpoint',r.type,event),staged]
+      return [cue(r.type==='END'?'Finish T'+id:'T'+id+' requests',r.type,event),staged,cue('Still volatile',r.type==='COMMIT'?'Pending':'Await flush',tx(id))]
+    }
+    case 'flush': {
+      if(!writes.length)return [cue('Data pages','Up to date',stored),cue('Writes','0',pool)]
+      const one=writes.length===1,a=writes[0]
+      return [cue('Check WAL','Through '+last,flushed),
+        cue('Write pages',list(writes),one?memory(a):pool),
+        cue('On disk',one?a+' = '+f.disk[a].value:count(writes.length,'page'),one?disk(a):stored,list(writes),1)]
+    }
+    case 'apply':
+    case 'skip': {
+      if(!pages[p]||n<pages[p])return [fromLog(),cue('Page '+p,pages[p]?'recLSN '+pages[p]:'Not dirty',pages[p]?dirty(p):dpt),
+        cue('Skip','No page read',pool)]
+      const was=previous.memory[p]
+      const apply=op==='apply'
+      return [fromLog(),cue('pageLSN vs LSN',was.lsn+(apply?' < ':' ≥ ')+n,memory(p)),
+        cue(apply?'Replay '+p:'Skip '+p,apply?was.value+' → '+f.memory[p].value:'Keep '+was.value,memory(p)+' b',
+          apply?p+' = '+f.memory[p].value:'')]
+    }
+    case 'begin-undo':
+      if(!queue.length)return [classify(),cue('Undo','No work',work)]
+      return [classify(),cue('Build ToUndo',list(queue),work,'lastLSN'),
+        cue('Pick largest',lsn(queue[0]),'#ram-meta [data-device="pending-'+queue[0]+'"]')]
+    case 'follow': {
+      const next=r.type==='CLR'?r.next:r.prev
+      return [fromLog(),cue(r.type==='CLR'?'undoNextLSN':'prevLSN',next?lsn(next):'End of chain',wal(n)+(r.type==='CLR'?' .kind':' > span:last-child')),
+        cue('ToUndo',list(queue),work,next?lsn(next):'')]
+    }
+    case 'revert': {
+      const clr=log.find(x=>x.lsn===f.generated[0])
+      return [cue('Undo '+lsn(n),'T'+id+' · '+p,wal(n)),
+        cue('Restore '+p,clr.before+' → '+clr.after,memory(p),p+' = '+clr.after),
+        cue('Log reversal','CLR '+clr.lsn,wal(clr.lsn),'CLR '+clr.lsn,1)]
+    }
+    case 'end':
+      return [cue('Write END','T'+id+' · '+lsn(n),wal(n)),cue('Remove T'+id,active.length+' left',tt,'END'),
+        cue('ToUndo',list(queue),work)]
+    case 'complete': {
+      const winners=log.filter(commit).map(x=>x.tx)
+      const repairs=Object.keys(f.memory).filter(k=>f.memory[k].lsn!==f.disk[k].lsn)
+      return [cue('Committed',names(winners)||'None',file),cue('Undo left','None',work),
+        cue('Awaiting write',repairs.length?list(repairs):'None',pool)]
+    }
+    default:throw new Error('No explanation for '+op)
+  }
+}

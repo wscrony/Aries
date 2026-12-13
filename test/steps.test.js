@@ -1,0 +1,77 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {simulate,setup,writeFrames,scenarios,crashAgain,readPage,flushBuffer} from '../sim/engine.js'
+import {describe} from '../sim/steps.js'
+
+function verify(trace){
+  for(const [i,f] of trace.entries()){
+    const snapshot=structuredClone(f)
+    const cues=describe(f,trace[i-1])
+    assert.ok(cues.length===2||cues.length===3)
+    assert.doesNotMatch(JSON.stringify(cues),/undefined|NaN|Infinity/)
+    for(const [step,c] of cues.entries()){
+      assert.ok(c.label&&c.value&&c.target)
+      if(c.carry)assert.ok(c.from<step)
+      if(c.target.startsWith('#wal ')){
+        const n=Number(c.target.match(/"(\d+)"/)[1])
+        assert.ok(f.log.some(r=>r.lsn===n))
+      }
+    }
+    assert.deepEqual(snapshot,f)
+  }
+}
+test('The guide describes each operation without mutating playback or restart state',()=>{
+  for(const [i] of scenarios.entries()){
+    const config=setup(i)
+    const before=writeFrames(config)
+    const trace=simulate(config)
+    verify([...before,...trace])
+    for(const f of trace.slice(2))verify(crashAgain(f,i))
+    for(const f of before)verify(simulate({...f,index:i,cutoff:f.log.length}))
+  }
+})
+test('Analysis shows the first durable record until the master pointer is published',()=>{
+  const writes=writeFrames(setup(1))
+  for(const [op,expected] of [['checkpoint',10],['publish',60]]){
+    const f=writes.find(frame=>frame.op===op)
+    const restart=simulate({...f,index:1,cutoff:f.log.length})
+    assert.equal(restart[2].op,'master')
+    assert.equal(restart[2].lsn,expected)
+    assert.deepEqual(restart[2].tt,{})
+    const cues=describe(restart[2],restart[1])
+    assert.equal(cues[0].value,op==='publish'?'LSN 60':'No pointer')
+    assert.equal(cues[1].value,'LSN '+expected)
+  }
+  const publication=writes.findIndex(f=>f.op==='publish')
+  assert.deepEqual(describe(writes[publication],writes[publication-1]).map(c=>c.value),['LSN 80','LSN 60','LSN 60'])
+})
+test('A scan, replay, skip and reversal each display the concrete decision',()=>{
+  const trace=simulate(setup())
+  const cuesFor=op=>{
+    const n=trace.findIndex(f=>f.op===op)
+    return describe(trace[n],trace[n-1]).map(c=>c.value)
+  }
+  assert.deepEqual(cuesFor('scan'),['T2 UPDATE','lastLSN 40','recLSN 40'])
+  assert.deepEqual(cuesFor('apply'),['T1 UPDATE','0 < 10','100 → 150'])
+  assert.deepEqual(cuesFor('skip'),['T2 UPDATE','20 ≥ 20','Keep 260'])
+  assert.deepEqual(cuesFor('revert'),['T2 · C','340 → 300','CLR 220'])
+})
+test('Manual branches show the actual durable boundary for a full or partial flush',()=>{
+  const before=simulate(setup())[0]
+  assert.equal(describe(flushBuffer(before)[0],before)[2].value,'60 → 80')
+  const hitA=readPage(before,'A')[0]
+  const hitB=readPage(hitA,'B')[0]
+  const events=readPage(hitB,'D')
+  verify([before,hitA,hitB,...events])
+  assert.equal(describe(events[0],hitB)[2].value,'60 → 70')
+})
+
+test('The two tables flow into the buffered END record before that record reaches the WAL',()=>{
+  const frames=writeFrames(setup())
+  const i=frames.findIndex(f=>f.op==='checkpoint')
+  const staged=describe(frames[i-1],frames[i-2])
+  assert.deepEqual(staged.map(c=>c.value),['2 rows','3 rows','LSN 50'])
+  assert.deepEqual(staged[2].copies,['TT','DPT'])
+  assert.match(staged[2].target,/#volatile-log .*50/)
+  assert.match(describe(frames[i],frames[i-1])[1].target,/#wal .*50/)
+})

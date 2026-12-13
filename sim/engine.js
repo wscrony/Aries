@@ -1,0 +1,518 @@
+// An LSN identifies a record in the durable log. A page has one integer value.
+// These examples use exclusive writes and fixed pages, with no allocation records.
+export const pages = ['A','B','C','D','E','F']
+export const capacity = 3
+export const logCapacity = 3
+export const base = {A:100,B:200,C:300,D:400,E:500,F:600}
+export const phases = ['Before crash','Crash','Analysis','Redo','Undo','Result']
+export const scenarios = [
+  {
+    name:'Basic recovery', detail:'Follow T1 and T2 through a checkpoint. One commit reaches disk before the crash.',
+    disk:{A:0,B:20,C:0},pending:2,
+    rows:[[1,'A',150],[2,'B',260],[0,'BEGIN_CKPT'],[2,'C',340],
+      [0,'END_CKPT'],[1,'COMMIT'],[2,'C',370],[2,'COMMIT']]
+  },
+  {
+    name:'Checkpoint',detail:'See why Redo can start before the last checkpoint.',
+    disk:{A:0,B:90,C:30},beforeCheckpoint:{C:30},
+    rows:[[1,'C',315],[1,'A',140],[1,'C',325],[1,'COMMIT'],[1,'END'],
+      [0,'BEGIN_CKPT'],[2,'C',360],[0,'END_CKPT'],[3,'B',215],[2,'COMMIT'],[3,'A',195]]
+  },
+  {
+    name:'Interrupted rollback',detail:'Resume two rollbacks without undoing a change twice.',
+    disk:{A:40,B:0,C:50},
+    rows:[[1,'A',125],[2,'B',275],[1,'COMMIT'],[3,'A',145],
+      [2,'C',400],[2,'ABORT'],[2,'CLR',50]]
+  },
+  {
+    name:'Buffer replacement',detail:'Read four pages with only three frames. See which copy makes room.',
+    disk:{D:0,E:0,F:0},warmup:['B'],
+    rows:[[1,'D',450],[2,'E',575],[1,'COMMIT'],[2,'F',640]]
+  }
+]
+
+const clone=x=>structuredClone(x)
+const pageMap=fn=>Object.fromEntries(pages.map(p=>[p,fn(p)]))
+export const pageVersion=(log,p,lsn)=>({value:lsn?log.find(r=>r.lsn===lsn&&r.page===p).after:base[p],lsn})
+export const latest=(log,p)=>[...log].reverse().find(r=>r.page===p)?.lsn||0
+export function records(index=0){
+  const current={...base},tail={},log=[],tt={},dpt={}
+  for(const [tx,op,value] of scenarios[index].rows){
+    const type=pages.includes(op)?'UPDATE':op
+    const r={lsn:(log.length+1)*10,tx,type,prev:tx?tail[tx]||0:0}
+    if(type==='UPDATE')Object.assign(r,{page:op,after:value})
+    if(tx)track(tt,r)
+    if(type==='END_CKPT')Object.assign(r,{begin:tail[0],dpt:clone(dpt),tt:clone(tt)})
+    if(type==='CLR'){
+      const undo=log.find(a=>a.lsn===value)
+      Object.assign(r,{page:undo.page,after:undo.before,next:undo.prev,undo:value})
+    }
+    if(r.page){
+      r.before=current[r.page]
+      current[r.page]=r.after
+      dpt[r.page]??=r.lsn
+      if(scenarios[index].beforeCheckpoint?.[r.page]===r.lsn)delete dpt[r.page]
+    }
+    tail[tx]=r.lsn
+    log.push(r)
+  }
+  return log
+}
+
+// The schedule belongs to the viewer. Recovery never consults it. Logical
+// reads and updates are different events even when no disk I/O is necessary.
+function transactionSchedule(index,source){
+  const events=[],seen=new Set()
+  function read(tx,page){
+    const key=tx+'-'+page
+    if(seen.has(key))return
+    events.push({tx,page,op:'R'})
+    seen.add(key)
+  }
+  for(const p of scenarios[index].warmup||[])read(1,p)
+  for(const r of source){
+    const op=({UPDATE:'W',COMMIT:'C',ABORT:'X',BEGIN_CKPT:'BEGIN_CKPT',END_CKPT:'END_CKPT'})[r.type]
+    if(!op)continue
+    if(r.page)read(r.tx,r.page)
+    events.push({...r,op})
+  }
+  return events
+}
+export function operationState(f,i){
+  const event=f.schedule[i]
+  if(i>=f.count)return 'Upcoming'
+  if(event.op==='R')return 'Read'
+  if(f.buffer.some(r=>r.lsn===event.lsn))return 'Buffered'
+  if(f.log.some(r=>r.lsn===event.lsn))return 'Durable'
+  return 'Lost'
+}
+export function setup(index=0,cutoff,writes=scenarios[index].disk,pending){
+  pending??=cutoff===undefined?scenarios[index].pending||0:0
+  cutoff??=scenarios[index].rows.length
+  const source=records(index).slice(0,cutoff)
+  if(pending&&!(cutoff===scenarios[index].rows.length&&Number.isInteger(pending)&&pending>0&&pending<=scenarios[index].pending))
+    throw new Error('Invalid buffered suffix for this example')
+  const log=source.slice(0,source.length-pending)
+  const checkpoint=log.find(r=>r.type==='END_CKPT')
+  // Only the advanced example requires an early page write. Other page
+  // versions selected in Experiment are saved after the snapshot.
+  const minimum=checkpoint?scenarios[index].beforeCheckpoint||{}:{}
+  const options=pageMap(p=>[0,...log.filter(r=>r.page===p).map(r=>r.lsn)].filter(lsn=>lsn>=(minimum[p]||0)))
+  const disk=pageMap(p=>pageVersion(log,p,options[p].filter(n=>n<=(writes[p]??0)).at(-1)??options[p][0]))
+  // Derive the initial picture from actual reads, updates and page writes.
+  const {memory,slots,lru,tt,dpt,master,buffer,schedule,count}=writeFrames({index,source,pending,disk}).at(-1)
+  return {index,cutoff,options,source,pending,log,disk,memory,slots,lru,tt,dpt,master,buffer,schedule,count}
+}
+
+// A flush advances the durable prefix in order. A pending commit becomes
+// durable only when its own record reaches the WAL file.
+function forceLog(pool,through,add,reason){
+  const {tt,log,buffer}=pool
+  const flushed=[]
+  while(buffer.length&&buffer[0].lsn<=through){
+    const r=buffer.shift()
+    log.push(r)
+    flushed.push(r.lsn)
+    if(r.tx&&!r.page)track(tt,r)
+  }
+  if(!flushed.length)return
+  const r=log.at(-1)
+  const title=flushed.length>1?'Flush '+flushed.length+' records to the WAL file':'Flush LSN '+r.lsn+' to the WAL file'
+  add('log-flush',title,reason,
+    'LSN '+flushed.join(', ')+'   ·   flushedLSN '+r.lsn+'   ·   '+buffer.length+' pending',
+    {lsn:r.lsn,tx:r.tx,page:r.page,flushed,cut:log.length})
+}
+
+function touch(lru,p){
+  const i=lru.indexOf(p)
+  if(i>=0)lru.splice(i,1)
+  lru.push(p)
+}
+
+// Slots are reusable locations, not fixed page identities. Only disk owns
+// the full page directory. This model uses LRU on unpinned frames.
+function fetchPage(pool,p,add,reason,meta={}){
+  const {memory,slots,lru,disk,log,dpt}=pool
+  if(memory[p]){
+    touch(lru,p)
+    return false
+  }
+  let i=slots.indexOf(null)
+  const victim=i===-1?lru[0]:null
+  if(victim){
+    i=slots.indexOf(victim)
+    const v=memory[victim]
+    if(v.lsn>disk[victim].lsn){
+      if(v.lsn>(log.at(-1)?.lsn||0))forceLog(pool,v.lsn,add,
+        'Save the log through LSN '+v.lsn+' before writing page '+victim+'. Later records can wait.')
+      const durable=log.at(-1)?.lsn||0
+      if(v.lsn>durable)throw new Error('Write-ahead log must be durable before eviction')
+      disk[victim]=clone(v)
+      delete dpt[victim]
+      add('flush','Write back '+victim+' before reading '+p,
+        'Frame '+(i+1)+' holds the least recently used page. Its cached copy is newer, so write it to disk before reusing the frame.',
+        'Page '+victim+'   ·   pageLSN '+v.lsn+' ≤ flushedLSN '+durable+'   ·   Next, load '+p,
+        {written:[victim],page:victim,requested:p})
+    }
+    lru.shift()
+    delete memory[victim]
+  }
+  slots[i]=p
+  touch(lru,p)
+  memory[p]=clone(disk[p])
+  const title=victim?'Replace '+victim+' with '+p+' in frame '+(i+1):'Read page '+p+' from disk'
+  const explanation=victim?'Only the cached copy of '+victim+' leaves memory. Both pages stay on disk. ':
+    'Copy '+p+' into frame '+(i+1)+'. The original stays on disk. '
+  add('load',title,explanation+reason,
+    'Page '+p+' = '+disk[p].value+'   ·   pageLSN '+disk[p].lsn+'   ·   '+lru.length+' / '+capacity+' frames used',
+    {...meta,page:p,evicted:victim})
+  return true
+}
+
+// Append a user-requested read to the timeline at a quiet point before a crash.
+function branchBefore(frame){
+  if(frame.phase!==0||frame.setup)
+    throw new Error('Select a disk page at the pre-crash snapshot')
+  const {memory,disk,slots,lru,log,dpt,tt,buffer,work,master,cut,schedule,count}=clone(frame)
+  const state={memory,disk,slots,lru,log,dpt,tt,buffer,work,master,cut,schedule,count,phase:0}
+  const events=[]
+  function add(op,title,why,detail,meta){
+    events.push(clone({...state,cut:log.length,op,title,why,detail,...meta}))
+  }
+  return {state,events,add}
+}
+export function flushBuffer(frame){
+  const {state,events,add}=branchBefore(frame)
+  if(!state.buffer.length)throw new Error('No pending records')
+  const commit=state.buffer.find(r=>r.type==='COMMIT')
+  forceLog(state,Infinity,add,commit?
+    'T'+commit.tx+' now has a durable COMMIT. Crash now and recovery will keep its changes. Only the log moved to disk.':
+    'All buffered records are durable. A log flush leaves the page copies on disk unchanged.')
+  return events
+}
+export function readPage(frame,p){
+  if(!pages.includes(p))throw new Error('Unknown page')
+  const {state,events,add}=branchBefore(frame)
+  const {memory,slots}=state
+  if(!fetchPage(state,p,add,'Reading a page does not change its value or create a log record.')){
+    add('hit','Page '+p+' is already in memory',
+      'A buffer hit reads the cached version directly. This makes '+p+' the most recently used page. No disk access is needed.',
+      'Frame '+(slots.indexOf(p)+1)+'   ·   Value '+memory[p].value+'   ·   pageLSN '+memory[p].lsn,{page:p})
+  }
+  return events
+}
+
+function track(tt,r){
+  if(r.type==='END'){delete tt[r.tx];return}
+  const status=({COMMIT:'Committing',ABORT:'Aborting',CLR:'Aborting'})[r.type]||'Running'
+  tt[r.tx]={status,last:r.lsn}
+}
+function writeLog(log,tt,tx,type,extra={}){
+  // Reserve 200 and above for restart records so discarded, buffered LSNs
+  // never alias an unrelated recovery record in the teaching timeline.
+  const r={tx,lsn:Math.max(200,log.at(-1).lsn+10),type,prev:tt[tx].last,...extra}
+  log.push(r)
+  track(tt,r)
+  return r
+}
+const fmt=nums=>nums.length?nums.join(', '):'∅'
+const pendingList=work=>Object.values(work).sort((a,b)=>b-a)
+const statusName=ids=>ids.map(id=>'T'+id).join(', ')
+
+// Record each operation as a self-contained snapshot so reverse playback is exact.
+// A second crash can start from ANY recovery snapshot and its durable prefix.
+export function simulate(config){
+  const pool=clone(config)
+  const {log,memory,disk,slots,lru,tt,dpt,master,buffer=[]}=pool
+  const work={},frames=[],cut=log.length
+  const schedule=config.schedule.slice(0,config.count),count=schedule.length
+  const record=lsn=>log.find(r=>r.lsn===lsn)
+  let phase=0
+  const add=(op,title,why,detail='',meta={})=>{
+    frames.push(clone({phase,op,title,why,detail,log,cut,memory,disk,slots,lru,tt,dpt,work,master,buffer,schedule,count,...meta}))
+  }
+  const custom=config.cutoff!==scenarios[config.index].rows.length||buffer.length!==(scenarios[config.index].pending||0)||
+    pages.some(p=>config.disk[p].lsn!==(scenarios[config.index].disk[p]??0))
+  if(config.interrupted){
+    add('restart','Another crash interrupts recovery',
+      'The current buffer will disappear again. Every log record written so far, including compensation records, is durable.',
+      'Use Next to crash at this exact point.')
+  }else if(buffer.length){
+    const commit=buffer.find(r=>r.type==='COMMIT')
+    const warning=commit?'T'+commit.tx+' is waiting for its COMMIT to reach disk. A crash now discards it.':'A crash now discards all pending records.'
+    add('before',commit?'Will T'+commit.tx+'’s commit survive?':'The log buffer still has work',
+      !custom&&config.index===0?'T1 committed after the checkpoint. T2’s COMMIT is still in memory. Flush log first to make both commits durable.':warning,
+      'WAL through LSN '+(log.at(-1)?.lsn||0)+'   ·   Buffered LSN '+buffer.map(r=>r.lsn).join(', '))
+  }else if(!log.length){
+    add('before','No changes have reached the log','The buffer pool may contain clean copies. Losing them has no effect on disk.')
+  }else if(custom){
+    const diff=pages.filter(p=>memory[p]&&memory[p].lsn!==disk[p].lsn)
+    add('before','Your crash point is LSN '+log.at(-1).lsn,
+      diff.length?(diff.length===1?'Page ':'Pages ')+diff.join(', ')+(diff.length===1?' differs':' differ')+' from disk. The log is safe through entry '+log.at(-1).lsn+'. Follow recovery to see which values survive.':
+      'All page versions are on disk. Even so, an unfinished transaction may have to be undone.',
+      'Each page shows its value and the number of its last applied log record.')
+  }else{
+    const intro=[
+      ['What survives a crash?', 'T1 committed its change to A, but disk still shows 100. T2’s change to B already reached disk. Press Play to see which changes survive.',
+       'Disk holds all six pages. Memory fits three copies. Select D on disk to try a page replacement.'],
+      ['A checkpoint is a starting point','Select the master record on disk. It points to BEGIN_CKPT at 60. END_CKPT at 80 saved both tables, including an older change to A.',
+       'Trace Analysis from 60, then watch Redo return to 20.'],
+      ['What if rollback crashes too?', 'T2 canceled an update to C. Its compensation record at 70 survived, but disk still holds 400. T3 is also unfinished.',
+       'A compensation log record (CLR) records work already undone.'],
+      ['Six disk pages, three memory frames','The database read B, D, E and F. The last read replaced B’s cached copy, but B is still on disk. Select A to see a dirty page written back before replacement.',
+       'Watch writes shows the reads in order. A crash clears the cached copies and leaves all six disk pages intact.']
+    ][config.index]
+    add('before',...intro)
+  }
+  phase=1
+  slots.fill(null)
+  lru.length=0
+  const lost=buffer.splice(0)
+  for(const obj of [memory,tt,dpt])for(const k of Object.keys(obj))delete obj[k]
+  add('crash','Memory disappears. Disk survives.',
+    lost.length?'The crash erased buffered LSN '+lost.map(r=>r.lsn).join(', ')+'. '+(lost.some(r=>r.type==='COMMIT')?'A pending COMMIT was lost. Recovery must undo any earlier unfinished changes that survived.':'Only records in the WAL file participate in recovery.'):
+    'The buffer pool, log buffer and recovery tables vanish. The data pages, master record and write-ahead log stay on disk.',
+    master?'The master record points to the checkpoint beginning at LSN '+master+'.':log.length?'Analysis will start at the first saved record, LSN '+log[0].lsn+'.':'The WAL file is empty.',
+    {lost:lost.map(r=>r.lsn)})
+  phase=2
+  const cp=master?record(master):null
+  if(cp){
+    add('master','Read the master record',
+      'The master record points to BEGIN_CHECKPOINT at '+master+'. Scan forward from there to find the saved tables and any changes made during the checkpoint.',
+      'The master record only changes after END_CHECKPOINT reaches disk.',{lsn:master})
+  }else{
+    const first=log[0]?.lsn
+    const saved=log.some(r=>r.type==='END_CKPT')
+    add('master',first?'Read the master record and start at LSN '+first:'Check for a recovery starting point',
+      (saved?'The checkpoint reached disk before the master pointer was updated.':'No checkpoint has been published yet.')+
+      (first?' Analysis must scan from the first saved log record.':' The WAL is empty. There are no records to scan.'),
+      'The master record stores the BEGIN location of the last published checkpoint.',{lsn:first})
+  }
+  for(const r of log.slice(cp?log.indexOf(cp)+1:0)){
+    const {tx,type,lsn,page}=r
+    if(type==='BEGIN_CKPT'){
+      if(!cp)add('scan','A checkpoint started at '+lsn,
+        'The master record still has no checkpoint pointer. Keep scanning the full log so earlier updates are included.',
+        'A BEGIN record alone does not save either table.',{lsn})
+      continue
+    }
+    if(type==='END_CKPT'){
+      // Snapshot at the end of this example's checkpoint. Preserve entries
+      // already observed while scanning forward from BEGIN.
+      for(const [p,rec] of Object.entries(r.dpt))dpt[p]=Math.min(dpt[p]??Infinity,rec)
+      for(const [id,t] of Object.entries(r.tt))if(!tt[id]||tt[id].last<=t.last)tt[id]=clone(t)
+      const earliest=Math.min(...Object.values(dpt))
+      const oldest=Object.keys(dpt).find(p=>dpt[p]===earliest)
+      add('checkpoint','Merge the checkpoint tables at '+lsn,
+        'Recover '+statusName(Object.keys(r.tt))+' and dirty pages '+Object.keys(r.dpt).join(', ')+'. Keep the earliest possible missing change for each page.',
+        'Analysis starts at '+(master||log[0].lsn)+'   ·   Redo starts at '+earliest+' for page '+oldest+'.',{lsn,page:oldest})
+      continue
+    }
+    track(tt,r)
+    const tag={lsn,tx,page}
+    if(page){
+      const first=dpt[page]===undefined
+      dpt[page]??=lsn
+      const change=type==='CLR'?'reversal on':'update to'
+      add('scan',`Trace T${tx}’s ${change} page ${page}`,
+        first?`Record ${lsn} as ${page}’s first possibly missing change (recLSN). Track ${lsn} as T${tx}’s latest record. No page data moves yet.`:
+        `${page} already has an earlier recLSN of ${dpt[page]}. Keep it and move T${tx}’s lastLSN to ${lsn}.`,
+        'Analysis uses the log. It has not checked the actual disk pages.',tag)
+    }else if(type==='COMMIT'){
+      add('scan',`T${tx} committed`,`T${tx}’s work must survive. A durable COMMIT says the transaction succeeded even if some of its pages are missing from disk.`,
+        'A COMMIT forces the log through this entry. Page writes can wait.',tag)
+    }else if(type==='ABORT'){
+      add('scan',`T${tx} started a rollback`,`The ABORT record starts cancellation. T${tx} stays in the transaction table until END confirms that rollback finished.`,
+        'Find any compensation records before deciding how much work remains.',tag)
+    }else if(type==='END'){
+      add('scan',`T${tx} already finished`,`The END record closes T${tx}. Remove it from the transaction table. Its updates may still need Redo.`,
+        'Finished transactions never enter Undo.',tag)
+    }
+  }
+  const winners=Object.keys(tt).filter(tx=>tt[tx].status==='Committing')
+  for(const tx of winners)writeLog(log,tt,+tx,'END')
+  const losers=Object.keys(tt).map(Number)
+  for(const tx of losers)if(tt[tx].status==='Running')writeLog(log,tt,tx,'ABORT')
+  add('classify','Identify unfinished transactions',
+    (winners.length?'Close '+statusName(winners)+' with END. ':'')+
+    (losers.length?'Mark '+statusName(losers)+' for rollback. Append ABORT for any transaction still running. Their changes still participate in Redo.':'No unfinished transaction remains. There will be nothing to undo.'),
+    'The dirty page table is conservative. Some of these pages may already be current.',{generated:log.slice(cut).map(x=>x.lsn)})
+  phase=3
+  const starts=Object.values(dpt)
+  const earliest=Math.min(...starts)
+  add('begin-redo',starts.length?'Begin Redo at LSN '+earliest:'No dirty pages to redo',
+    starts.length?'Start with the smallest recLSN. Replay missing page changes in log order, including unfinished transactions and compensation records.':'No page changes are missing according to the reconstructed table.',
+    starts.length?'min('+fmt(starts)+') = '+earliest+'   ·   Only UPDATE and CLR records change pages.':'The dirty page table is empty.',{lsn:starts.length?earliest:null})
+  for(const r of log.slice(0,cut)){
+    const {page:p,lsn,tx,type,after}=r
+    if(!p||lsn<earliest)continue
+    const tag={lsn,page:p,tx}
+    if(dpt[p]===undefined||lsn<dpt[p]){
+      add('skip','Skip entry '+lsn+' without reading '+p,
+        dpt[p]===undefined?'This page is absent from the dirty page table. The checkpoint already accounts for it.':
+        `This edit predates ${p}’s first possible missing update at ${dpt[p]}. Redo can skip it before reading the disk.`,
+        dpt[p]===undefined?'No dirty page entry.':`LSN ${lsn} < recLSN ${dpt[p]}`,tag)
+      continue
+    }
+    fetchPage(pool,p,add,'Compare its pageLSN with LSN '+lsn+' to decide whether Redo needs to replay this change.',tag)
+    const old=memory[p]
+    if(old.lsn>=lsn){
+      add('skip',`Skip entry ${lsn}. ${p} is up to date.`,
+        `Page ${p} already includes this change. Applying it again could duplicate work or overwrite a newer value.`,
+        `pageLSN ${old.lsn} ≥ record LSN ${lsn}   ·   Skip`,tag)
+    }else{
+      memory[p]={value:after,lsn}
+      const why=type==='CLR'?'This is a compensation record. Reapply the earlier cancellation so that it survives the new crash.':
+        losers.includes(tx)?`Even though T${tx} never committed, Redo reconstructs the exact history first. Undo will remove this change later.`:
+        `T${tx} committed. This update was missing from the page, so restore its value and advance pageLSN to ${lsn}.`
+      add('apply',`Replay ${p} from ${old.value} to ${after}`,why,
+        `pageLSN ${old.lsn} < record LSN ${lsn}   ·   Apply ${type}`,tag)
+    }
+  }
+  phase=4
+  for(const tx of losers)work[tx]=tt[tx].last
+  add('begin-undo',losers.length?'Work backward through unfinished transactions':'Nothing to undo',
+    losers.length?'Start from each unfinished transaction’s lastLSN. Always visit the largest pending LSN first. Follow previous records within that transaction.':
+    'Every transaction finished. Keep the restored values.',
+    'To undo   { '+fmt(pendingList(work))+' }')
+  while(Object.keys(work).length){
+    const lsn=Math.max(...Object.values(work))
+    const r=record(lsn), {tx,page:p}=r
+    const tag={lsn,tx,page:p}
+    const next=r.type==='CLR'?r.next:r.prev
+    if(next)work[tx]=next
+    else delete work[tx]
+    if(r.type==='CLR'){
+      add('follow','Follow CLR '+lsn+' to '+(next||'the end'),
+        `This compensation already reversed entry ${r.undo}. Follow undoNextLSN to avoid undoing that update a second time.`,
+        'undoNextLSN = '+(next||'none')+'   ·   Never undo a CLR.',tag)
+    }else if(r.type==='UPDATE'){
+      fetchPage(pool,p,add,'Undo needs this copy to reverse the unfinished change.',tag)
+      const value=memory[p].value
+      const clr=writeLog(log,tt,tx,'CLR',{page:p,before:value,after:r.before,next,undo:lsn})
+      memory[p]={value:r.before,lsn:clr.lsn}
+      dpt[p]??=clr.lsn
+      add('revert',`Undo T${tx} on ${p} from ${value} to ${r.before}`,
+        `Restore the old value and log this reversal as CLR ${clr.lsn}. The page now carries that new LSN. A second crash can replay the reversal safely.`,
+        'CLR '+clr.lsn+'   ·   undoNextLSN = '+(next||'none'),{...tag,generated:[clr.lsn]})
+    }else{
+      add('follow',`Follow T${tx} back to ${next||'the beginning'}`,
+        `Entry ${lsn} is an ${r.type} record. It changes no page, so follow its prevLSN to the previous record of T${tx}.`,
+        'prevLSN = '+(next||'none'),tag)
+    }
+    if(!next){
+      const end=writeLog(log,tt,tx,'END')
+      add('end','Close T'+tx+' with END',
+        `No older changes remain for T${tx}. Append END at ${end.lsn} and remove T${tx} from the transaction table.`,
+        Object.keys(work).length?'Still pending   { '+fmt(pendingList(work))+' }':'All rollbacks are complete.',{lsn:end.lsn,tx,generated:[end.lsn]})
+    }
+  }
+  phase=5
+  const values=pages.map(p=>p+' = '+(memory[p]||disk[p]).value).join('   ·   ')
+  const written=pages.filter(p=>memory[p]&&memory[p].lsn!==disk[p].lsn)
+  const committed=log.filter(r=>r.type==='COMMIT').map(r=>r.tx)
+  const summary=committed.length?'Only changes from '+statusName(committed)+' survive.':'No transaction committed. All pages have their original values.'
+  const result=config.index===0&&committed.includes(1)&&!committed.includes(2)&&log.some(r=>r.type==='UPDATE'&&r.page==='C')?
+    'T1 committed, so A keeps 150. T2 has no durable COMMIT, so B and C return to 200 and 300.':config.index===0&&committed.includes(2)?
+    'Both commits reached the WAL. Keep A at 150, B at 260 and C at 370.':summary
+  add('complete','Recovery is complete',result+(written.length?
+    ' The log protects the repairs until the pages reach disk.':' Disk already has the recovered pages.'),values)
+  for(const p of written)disk[p]=clone(memory[p])
+  for(const p of Object.keys(dpt))delete dpt[p]
+  add('flush','Later, the buffer manager writes to disk',
+    written.length?'Write the repaired pages to disk after their log records are durable. This final flush is shown for comparison and is not required to finish ARIES recovery.':
+    'Disk already holds the recovered versions. No further page writes are needed.',
+    values,{written})
+  return frames
+}
+export function crashAgain(frame,index){
+  return simulate({...clone(frame),index,interrupted:true,cutoff:frame.log.length})
+}
+
+// Replay the workload, including reads, buffered changes and batch flushes.
+// The last durable prefix is configurable independently of the data pages.
+export function writeFrames(config){
+  const {source,disk:target,index,pending=0}=config
+  const frames=[],log=[],buffer=[],tt={},dpt={},work={}
+  const disk=pageMap(p=>pageVersion([],p,0)),memory={},slots=Array(capacity).fill(null),lru=[]
+  const pool={disk,memory,slots,lru,log,dpt,buffer,tt}
+  const cp=source.find(r=>r.type==='END_CKPT')
+  const schedule=transactionSchedule(index,source)
+  let master=null,count=0
+  function add(op,title,why,detail,meta={}){
+    frames.push(clone({phase:0,setup:true,op,title,why,detail,log,cut:log.length,
+      memory,disk,slots,lru,tt,dpt,work,master,buffer,schedule,count,...meta}))
+  }
+  function save(p){
+    const {lsn,value}=memory[p]
+    forceLog(pool,lsn,add,'Page '+p+' needs the WAL through '+lsn+'. Write the pending records in order before saving the page.')
+    disk[p]=clone(memory[p]);delete dpt[p]
+    const r=source.find(row=>row.lsn===lsn)
+    const reason=tt[r.tx]?.status==='Running'?
+      'T'+r.tx+' has not committed. Undo can restore the old value from the durable log if a crash happens now.':
+      'The log for this version is durable. The stored page now matches memory.'
+    add('flush','Write page '+p+' to disk',reason,
+      'Page '+p+' = '+value+'   ·   pageLSN '+lsn+'   ·   Removed from the dirty page table',
+      {written:[p],page:p,tx:r.tx,lsn})
+  }
+  function read(){
+    const {tx,page:p}=schedule[count]
+    const event=count++
+    const message='T'+tx+' reads '+p+' = '+(memory[p]||disk[p]).value+'. A read creates no update log record.'
+    if(!fetchPage(pool,p,add,message,{tx,event}))
+      add('hit','T'+tx+' reads '+p+' in memory',message,'Buffer hit   ·   No disk I/O',{tx,event,page:p})
+  }
+  add('initial',index===0?'Rewind to the first write':'Six pages on disk, three empty frames',
+    'Read the schedule from top to bottom. Each column belongs to a transaction. Reads load pages into memory. Writes also create log records.',
+    index===0&&cp?'T1 writes A and T2 writes B before the checkpoint begins.':'Select a row to jump to that operation. Reads leave no WAL record.')
+  for(const _ of scenarios[index].warmup||[])read()
+  for(const [i,r] of source.entries()){
+    const {lsn,tx,type,page:p,after}=r
+    const tag={lsn,tx,page:p}
+    if(type==='UPDATE'&&schedule[count]?.op==='R')read()
+    else if(p)fetchPage(pool,p,add,'Use the cached copy of '+p+'.',{tx})
+    if(schedule[count]?.lsn===lsn)tag.event=count++
+    buffer.push(r)
+    if(p){
+      track(tt,r)
+      memory[p]={value:after,lsn};dpt[p]??=lsn
+    }else if(type==='COMMIT')tt[tx]={status:'Pending',last:lsn}
+    const commit=type==='COMMIT'
+    const during=p&&cp&&lsn>cp.begin&&lsn<cp.lsn
+    add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):'Stage '+type+' in the log buffer',
+      during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. END will capture this update in both tables.':
+      p?'The value changes from '+r.before+' to '+after+'. Keep LSN '+lsn+' in memory until a log flush. The page must wait for this record before it can reach disk.':
+      type==='BEGIN_CKPT'?'The checkpoint begins at LSN '+lsn+'. Transactions can keep working while the recovery tables are captured.':
+      type==='END_CKPT'?'Copy the transaction table (TT) and dirty page table (DPT) into END_CKPT. This log record is still in memory.':
+      commit?'T'+tx+' requested a commit. It is safe to report success only after its COMMIT reaches the WAL file.':'Record '+lsn+' is still in memory. A crash now would discard it.',
+      'Buffered LSN '+buffer.map(x=>x.lsn).join(', ')+'   ·   flushedLSN '+(log.at(-1)?.lsn||0),tag)
+    if(i>=source.length-pending)continue
+    const beforeSnapshot=cp&&lsn<cp.lsn
+    if(p){
+      if(beforeSnapshot&&scenarios[index].beforeCheckpoint?.[p]===lsn)save(p)
+      else if(target[p].lsn===lsn&&!(beforeSnapshot&&cp.dpt[p]))save(p)
+    }
+    const boundary=i+1===source.length-pending
+    if(!p||boundary||buffer.length>=logCapacity){
+      const reason=commit?'T'+tx+' can now confirm success. All earlier log records are durable too. Data pages can be saved later.':
+        type==='END_CKPT'?'The WAL now holds both tables inside END_CKPT. Select the row to inspect the snapshots. The master pointer can now change.':
+        type==='BEGIN_CKPT'?'The checkpoint starts here. Other transactions may still change pages while it runs.':
+        type==='END'?'Remove T'+tx+' from the transaction table. Its pages may still need Redo.':
+        type==='ABORT'?'T'+tx+' is rolling back. Follow its previous records until all updates are reversed.':
+        type==='CLR'?'The reversal and its undoNextLSN are now safe if rollback is interrupted.':
+        'The log writer saves the pending records in order. This makes the changes recoverable without writing any data pages.'
+      forceLog(pool,Infinity,add,reason)
+    }
+    if(type==='END_CKPT'){
+      // Record the moment between forcing END and advancing the master.
+      frames.at(-1).op='checkpoint'
+      frames.at(-1).title='Save END_CKPT in the WAL'
+      master=r.begin
+      add('publish','Update the master record',
+        'The checkpoint is durable. Store its BEGIN location in the master record on disk. After a crash, Analysis can now start at '+master+'.',
+        'The master points to BEGIN, while END contains the saved tables.',{lsn:master})
+      for(const p of pages)if(dpt[p]&&target[p].lsn===memory[p].lsn)save(p)
+    }
+  }
+  return frames
+}
