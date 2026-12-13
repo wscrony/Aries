@@ -124,18 +124,32 @@ export function createMotion(board){
     animate(canvas,[{opacity:0},{opacity:1,offset:.09},{opacity:1,offset:.83},{opacity:0}],start,1120)
   }
 
-  // On a crash or log flush, briefly overlay an inert picture of the previous
-  // rows. This also works on replay and reverse seeks, independent of DOM history.
+  // Rebuild the old rows from the preceding snapshot, including on replay
+  // and reverse seeks. A row must stay visible while its cause is being read.
   function departing(f,prev,at){
-    if(!prev||reduced.matches||(!f.flushed&&f.op!=='crash'))return []
+    if(!prev||reduced.matches)return []
+    const crash=f.op==='crash'
+    const ids=crash?['volatile-log','frames','live-tx','live-dirty']:f.flushed?['volatile-log']:[]
+    const removed=new Set()
+    function collect(id,prefix,old,live){
+      const missing=Object.keys(old).filter(k=>!(k in live))
+      if(!missing.length)return
+      ids.push(id)
+      for(const k of missing)removed.add(prefix+k)
+    }
+    if(!crash){
+      collect('live-tx','tt-',prev.tt,f.tt)
+      collect('live-dirty','dpt-',prev.dpt,f.dpt)
+    }
+    if(!ids.length)return []
     board.show(prev,at-1)
-    const ids=f.op==='crash'?['volatile-log','frames','live-tx','live-dirty']:['volatile-log']
     return ids.map(id=>{
       const copy=$(id).cloneNode(true)
       copy.removeAttribute('id')
       copy.className='departing'
       copy.inert=true
       copy.querySelectorAll('button').forEach(el=>{
+        if(removed.has(el.dataset.device))el.classList.add('retiring')
         for(const attr of [...el.attributes])if(attr.name!=='class')el.removeAttribute(attr.name)
         el.classList.remove('on','added','related')
       })
@@ -150,6 +164,23 @@ export function createMotion(board){
       if(!copy.children.length)continue
       place(copy,box)
       copy.style.height='auto'
+      if(!crash&&id!=='volatile-log'){
+        const when=beat(id==='live-dirty'||f.flushed?2:1)
+        const finish=when+650
+        let shift=0
+        for(const row of copy.children){
+          if(row.classList.contains('retiring')){
+            shift+=row.offsetHeight
+            animate(row,[{backgroundColor:'var(--flash)',opacity:1},{backgroundColor:'#ffddd5',opacity:1,offset:.62},
+              {transform:'translateX(10px)',opacity:0}],when-130,560,soft)
+          }else if(shift){
+            animate(row,[{transform:'translateY(0)'},{transform:'translateY(-'+shift+'px)'}],when+300,350,soft)
+          }
+        }
+        animate(target,[{opacity:0},{opacity:1}],finish-50,100)
+        animate(copy,[{opacity:1},{opacity:0}],finish-50,100)
+        continue
+      }
       animate(target,[{opacity:0},{opacity:1}],crash?end:beat(1),260)
       animate(copy,[
         {opacity:1,transform:'translateY(0)',background:'white'},
@@ -177,7 +208,7 @@ export function createMotion(board){
       const row=resolved('#frames [data-pg="'+p+'"]')
       const when=op==='apply'?action:beat(op==='revert'?1:op==='edit-page'?0:2)
       changeValue(row?.children[1],was.value,op==='edit-page'?beat(1):when)
-      changeValue(row?.children[2],was.lsn,when)
+      changeValue(row?.children[2],was.lsn,op==='revert'?beat(2)+330:when)
       changeValue(row?.children[3],was.latch?'X-latch':was.lsn===prev.disk[p].lsn?'Clean':'Dirty',when,'old-state')
     }
     if(op==='flush')for(const key of f.written||[]){
@@ -202,12 +233,20 @@ export function createMotion(board){
         changeValue(row.querySelector('.undo-nxt'),prev.tt[f.tx].undoNxtLSN,beat(1),'old-nxt')
       }
     }
-    if(op==='buffer')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(f.buffer.at(-1).type==='END_CKPT'?2:1))
+    if(op==='buffer'){
+      reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(f.buffer.at(-1).type==='END_CKPT'?2:1))
+      if(f.tx&&prev.tt[f.tx]){
+        const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
+        changeValue(row.querySelector('.last'),prev.tt[f.tx].last,beat(2),'old-tail')
+        changeValue(row.querySelector('.status'),prev.tt[f.tx].state,beat(2),'old-status')
+      }
+    }
     if(f.phase===2&&['register','scan','dirty','checkpoint'].includes(op)){
       for(const [id,t] of Object.entries(f.tt)){
         const row=resolved('#live-tx [data-device="tt-'+id+'"]')
         if(!prev.tt[id])reveal(row,beat(1))
         else{
+          changeValue(row.querySelector('.status'),prev.tt[id].state,beat(1),'old-status')
           changeValue(row.querySelector('.last'),prev.tt[id].last,beat(1))
           changeValue(row.querySelector('.undo-nxt'),prev.tt[id].undoNxtLSN,beat(1),'old-undo')
         }
@@ -243,7 +282,7 @@ export function createMotion(board){
       changeValue(resolved('#ram-meta [data-device="buffer"] b'),prev.log.at(-1)?.lsn||0,beat(2),'old-register')
     }
     if(f.flushed||f.generated?.length){
-      const when=beat(f.flushed?1:op==='end'?0:2)
+      const when=beat(f.flushed?1:op==='end'||op==='classify'?0:2)
       root.querySelectorAll('#wal .added').forEach((row,i)=>reveal(row,when+i*90))
     }
   }
@@ -260,7 +299,8 @@ export function createMotion(board){
       if(!d.saved&&i!==d.active)continue
       const line=lines[i],arrow=line.querySelector('i')
       const t=d.saved?beat(3+i):beat(1)
-      const source=resolved(r.source),target=resolved(r.target)
+      const origin=resolved(r.source),target=resolved(r.target)
+      const source=origin?.classList.contains('caption')?line.querySelector('.clr-from b'):origin
       animate(line,flash(line),t-1060,1390)
       animate(arrow,[{opacity:0,transform:'translateX(-12px)'},{opacity:1,transform:'translateX(8px)',offset:.8},
         {opacity:1,transform:'translateX(0)'}],t-940,1060,soft)

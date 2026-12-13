@@ -224,7 +224,8 @@ function recoveryRecord(log,tt,tx,type){
   // never alias an unrelated recovery record in the teaching timeline.
   return {tx,lsn:Math.max(200,log.at(-1).lsn+10),type,prev:tt[tx].last}
 }
-function appendRecovery(log,tt,r){
+function appendEnd(log,tt,tx){
+  const r=recoveryRecord(log,tt,tx,'END')
   log.push(r)
   track(tt,r)
   return r
@@ -318,6 +319,16 @@ export function simulate(config){
   for(const r of log.slice(cp?log.indexOf(cp)+1:0)){
     const {tx,type,lsn,page}=r
     const tag={lsn,tx,page}
+    // Preserve the lookup before Figure 10 dispatches END. A first-seen
+    // transaction still goes through the normal register step.
+    if(type==='END'){
+      const t=tt[tx]
+      add('read-end','Read T'+tx+'’s END at LSN '+lsn,
+        'Read the durable END from the WAL. '+(t?
+          'Find T'+tx+' in the transaction table. Its lastLSN is still '+t.last+'. The next step removes this row.':
+          'T'+tx+' has no row yet. Figure 10 registers it before processing the END.'),
+        'Figure 10 · LSN '+lsn,{...tag,action:'Read END'})
+    }
     const merge=analyzeRecord(tt,dpt,r,(op,previousUndo)=>{
       const pointer=tt[tx].undoNxtLSN
       const detail='Figure 10   ·   LSN '+lsn
@@ -369,14 +380,14 @@ export function simulate(config){
       add('scan','T'+tx+' started rollback','Set the state to U. ROLLBACK advances lastLSN and leaves the undo pointer unchanged.',
         'UndoNxtLSN '+tt[tx].undoNxtLSN,tag)
     }else if(type==='END'){
-      add('scan','Close T'+tx+' at END '+lsn,r.commit?'The durable END confirms the commit. Remove T'+tx+' from the transaction table. Its pages may still need Redo.':
+      add('scan','Remove T'+tx+' from the transaction table',r.commit?'END '+lsn+' confirms the commit. Remove only T'+tx+'. Its pages may still need Redo.':
         'Rollback is complete. Remove T'+tx+' from the transaction table.',
-        'END removes the transaction. The dirty page table stays unchanged.',tag)
+        'Figure 10 · LSN '+lsn,{...tag,action:'Remove T'+tx})
     }
   }
   const generated=[]
   const {closed,losers,prepared,redoLSN}=finishAnalysis(tt,dpt,id=>{
-    generated.push(appendRecovery(log,tt,recoveryRecord(log,tt,id,'END')).lsn)
+    generated.push(appendEnd(log,tt,id).lsn)
   })
   add('classify','Finish Analysis',
     (closed.length?'Write the missing END for '+statusName(closed)+' with UndoNxtLSN 0. ':'')+
@@ -391,12 +402,14 @@ export function simulate(config){
     starts.length?'Compare every recLSN in the dirty page table. The smallest is '+scanStart+'. Scan the WAL forward from there.'+
       (master&&scanStart<master?' This is earlier than the checkpoint at '+master+'.':''):'No page changes are missing according to the reconstructed table.',
     starts.length?'min('+fmt(starts)+') = '+scanStart+'   ·   Only UPDATE and CLR records change pages.':'The dirty page table is empty.',{lsn:starts.length?scanStart:null})
-  for(const [index,r] of log.slice(0,cut).entries()){
+  // Figure 11 scans to the end of the log, including any END just
+  // appended during Analysis. The crash boundary remains at cut.
+  for(const [index,r] of log.entries()){
     const {page:p,lsn,tx,type,after}=r
     if(!scanStart||lsn<scanStart)continue
     const tag={lsn,page:p,tx}
     if(!p||r.redoable===false){
-      const nextLSN=index+1<cut?log[index+1].lsn:null
+      const nextLSN=log[index+1]?.lsn??null
       const info=type==='BEGIN_CKPT'?'This marker starts a checkpoint.':
         type==='END_CKPT'?'Analysis already merged the checkpoint tables.':
         type==='END'?'This record closes T'+tx+'.':
@@ -459,7 +472,7 @@ export function simulate(config){
       fetchPage(pool,p,add,'Undo needs this copy to reverse the unfinished change.',tag)
       const value=memory[p].value
       const wasClean=memory[p].lsn===disk[p].lsn
-      // A draft is only a teaching overlay. Until appendRecovery the page,
+      // A draft is only a teaching overlay. Until the reversal the page,
       // WAL, transaction table and work queue retain their pre-undo values.
       const clr={...recoveryRecord(log,tt,tx,'CLR'),page:p,before:value,after:r.before,undo:lsn}
       const detail='CLR '+clr.lsn
@@ -472,13 +485,18 @@ export function simulate(config){
         'Read prevLSN from the UPDATE being undone. Copy '+next+' into UndoNxtLSN. '+
         (next?'After undoing '+lsn+', T'+tx+' will resume at '+next+'.':'Zero marks the end of T'+tx+'’s chain.'),
         detail,{...tag,action:'UndoNxtLSN',draft:clr})
-      appendRecovery(log,tt,clr)
+      // Figure 12. Restore the value, log the reversal, then install its
+      // LSN. The original UPDATE supplies both copies of the undo pointer.
+      memory[p].value=r.before
+      log.push(clr)
+      memory[p].lsn=clr.lsn
+      tt[tx].last=clr.lsn
+      tt[tx].undoNxtLSN=r.prev
       syncWork()
-      memory[p]={value:r.before,lsn:clr.lsn}
       // A CLR starts a new dirty interval if Redo found a clean copy.
       if(wasClean||dpt[p]===undefined)dpt[p]=clr.lsn
       add('revert',`Restore ${p} and update T${tx} from CLR ${clr.lsn}`,
-        `Restore ${p} from ${value} to ${r.before}. Append CLR ${clr.lsn}. Its LSN becomes pageLSN and T${tx}’s lastLSN. Copy its UndoNxtLSN (${next}) into T${tx}.`,
+        `Restore ${p} from ${value} to ${r.before}. Log CLR ${clr.lsn}, then set pageLSN and lastLSN to ${clr.lsn}. UPDATE ${lsn}’s prevLSN sets T${tx}’s UndoNxtLSN to ${next}.`,
         detail,{...tag,action:'Update TT',generated:[clr.lsn]})
       if(next){
         const largest=Math.max(...Object.values(work))
@@ -494,7 +512,7 @@ export function simulate(config){
         'prevLSN = '+(next||'none'),tag)
     }
     if(!next){
-      const end=appendRecovery(log,tt,recoveryRecord(log,tt,tx,'END'))
+      const end=appendEnd(log,tt,tx)
       add('end','Close T'+tx+' with END',
         `No older changes remain for T${tx}. Append END at ${end.lsn} and remove T${tx} from the transaction table.`,
         Object.keys(work).length?'Still pending   { '+fmt(pendingList(work))+' }':'All rollbacks are complete.',{lsn:end.lsn,tx,generated:[end.lsn]})

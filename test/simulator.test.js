@@ -46,7 +46,107 @@ function verifyPool(f){
     if(m)assert.equal(m.latch?.before??m.value,m.lsn?all.find(r=>r.lsn===m.lsn&&r.page===p)?.after:base[p])
   }
 }
+// Check intermediate frames against the log inputs, independent of the
+// simulator's table helpers. A correct final value can hide a wrong step.
+function verifyPasses(trace){
+  const crash=trace[1],tt={},dpt={}
+  const start=crash.master?crash.log.findIndex(r=>r.lsn===crash.master)+1:0
+  let i=3 // pre-crash, crash, master
+  const check=(op,lsn)=>{
+    const f=trace[i++]
+    assert.equal(f.phase,2)
+    assert.equal(f.op,op)
+    assert.equal(f.lsn,lsn)
+    assert.deepEqual(f.tt,tt)
+    assert.deepEqual(f.dpt,dpt)
+  }
+  // Figure 10. Compare the state at each instruction, including END lookup.
+  for(const r of crash.log.slice(start)){
+    const {lsn,tx,type,page}=r
+    if(type==='BEGIN_CKPT'){check('scan',lsn);continue}
+    if(type==='END_CKPT'){
+      for(const [id,t] of Object.entries(r.tt))tt[id]??={...t}
+      Object.assign(dpt,r.dpt)
+      check('checkpoint',lsn)
+      continue
+    }
+    if(type==='END')check('read-end',lsn)
+    if(!tt[tx]){
+      tt[tx]={state:'U',last:lsn,undoNxtLSN:r.prev}
+      check('register',lsn)
+    }
+    const t=tt[tx]
+    if(type==='END')delete tt[tx]
+    else{
+      t.last=lsn
+      if(type==='PREPARE')t.state='P'
+      if(type==='ROLLBACK')t.state='U'
+      if(type==='UPDATE'&&r.undoable!==false)t.undoNxtLSN=lsn
+      if(type==='CLR')t.undoNxtLSN=r.undoNxtLSN
+    }
+    check('scan',lsn)
+    if(page&&r.redoable!==false&&!(page in dpt)){
+      dpt[page]=lsn
+      check('dirty',lsn)
+    }
+  }
+  const closed=Object.keys(tt).filter(id=>tt[id].state==='U'&&!tt[id].undoNxtLSN)
+  const classified=trace[i]
+  assert.deepEqual(classified.log.slice(crash.log.length).map(r=>[r.type,r.tx,r.prev]),
+    closed.map(id=>['END',+id,tt[id].last]))
+  for(const id of closed)delete tt[id]
+  check('classify',undefined)
+  // Figure 11. Scan even the records which do not require a page read.
+  const min=Math.min(...Object.values(dpt))
+  assert.equal(trace[i++].lsn,Number.isFinite(min)?min:null)
+  for(const r of classified.log.filter(r=>r.lsn>=min)){
+    const {page:p,lsn}=r
+    const candidate=p&&r.redoable!==false&&dpt[p]<=lsn
+    const prev=trace[i-1]
+    if(candidate&&!prev.memory[p]){
+      if(trace[i].op==='flush'){
+        for(const victim of trace[i].written)delete dpt[victim]
+        i++
+      }
+      assert.equal(trace[i].op,'load')
+      assert.equal(trace[i++].page,p)
+    }
+    const page=prev.memory[p]||prev.disk[p]
+    const f=trace[i++]
+    assert.equal(f.lsn,lsn)
+    assert.deepEqual(f.tt,tt)
+    assert.equal(f.op,!p||r.redoable===false?'pass':candidate&&page.lsn<lsn?'apply':'skip')
+    if(f.op==='apply')assert.deepEqual(f.memory[p],{value:r.after,lsn})
+    if(f.op==='skip'&&candidate)dpt[p]=page.lsn+1
+    assert.deepEqual(f.dpt,dpt)
+  }
+  // Figure 12. A completed reversal must be logged before END removes the row.
+  assert.equal(trace[i].op,'begin-undo')
+  for(;trace[i].phase===4;i++){
+    const f=trace[i],prev=trace[i-1],r=f.log.at(-1)
+    if(f.op==='revert'||f.op==='follow'){
+      assert.equal(f.lsn,Math.max(...Object.values(prev.work)))
+      const update=prev.log.find(x=>x.lsn===f.lsn)
+      assert.equal(f.tt[f.tx].undoNxtLSN,update.type==='CLR'?update.undoNxtLSN:update.prev)
+      if(f.op==='revert'){
+        assert.equal(r.type,'CLR')
+        assert.equal(r.prev,prev.tt[f.tx].last)
+        assert.equal(r.undoNxtLSN,update.prev)
+        assert.equal(f.tt[f.tx].last,r.lsn)
+        assert.deepEqual(f.memory[f.page],{value:update.before,lsn:r.lsn})
+      }
+    }
+    if(f.op==='end'){
+      assert.equal(prev.tt[f.tx].undoNxtLSN,0)
+      assert.equal(r.type,'END')
+      assert.equal(r.prev,prev.tt[f.tx].last)
+      assert.equal(f.tt[f.tx],undefined)
+    }
+  }
+}
+
 function verify(trace,wanted){
+  verifyPasses(trace)
   trace.forEach(verifyPool)
   const done=trace.at(-2),saved=trace.at(-1)
   assert.equal(done.op,'complete')
@@ -435,13 +535,19 @@ test('Basic recovery publishes a fuzzy checkpoint between updates and keeps its 
   assert.ok(trace.every(f=>f.master===30))
   assert.equal(trace[2].lsn,30)
   const merge=trace.findIndex(f=>f.merge)
-  const [dirty,merged,ended,classified]=trace.slice(merge-1)
+  const [dirty,merged,reading,ended,classified]=trace.slice(merge-1)
   assert.deepEqual(dirty.dpt,{C:40})
   assert.deepEqual(merged.merge.scan,{tt:dirty.tt,dpt:dirty.dpt})
   assert.deepEqual(merged.merge.saved,{tt:cp.tt,dpt:cp.dpt})
   assert.deepEqual(merged.dpt,{...cp.dpt,C:40})
   assert.deepEqual(merged.tt,{1:cp.tt[1],2:{state:'U',last:40,undoNxtLSN:40}})
+  assert.equal(reading.op,'read-end')
+  assert.equal(reading.lsn,60)
+  assert.deepEqual(reading.tt,merged.tt)
+  assert.deepEqual(reading.dpt,merged.dpt)
   assert.equal(ended.tt[1],undefined)
+  assert.deepEqual(ended.tt[2],reading.tt[2])
+  assert.deepEqual(ended.dpt,reading.dpt)
   assert.equal(ended.lsn,60)
   assert.deepEqual(classified.generated,[])
   assert.deepEqual(trace.find(f=>f.op==='begin-undo').work,{2:40})

@@ -27,7 +27,7 @@ test('CLR 200 copies the transaction tail and UPDATE 40’s predecessor from dif
   const panel=decisionFor(saved,second)
   assert.deepEqual(panel.routes.map(r=>[r.source,r.target,r.old,r.result]),[
     ['#wal [data-record="200"] > b','#live-tx [data-device="tt-2"] .last',40,200],
-    ['#wal [data-record="200"] .kind','#live-tx [data-device="tt-2"] .undo-nxt',40,20]
+    ['#wal [data-record="40"] .prev-lsn','#live-tx [data-device="tt-2"] .undo-nxt',40,20]
   ])
   assert.equal(saved.memory.C.lsn,200)
   assert.deepEqual(saved.work,{2:20})

@@ -100,6 +100,15 @@ Replacing both tables with the snapshot would omit C from Redo and start T2’s 
 
 The rules differ by table. An existing transaction keeps its entire scanned row. A saved page supplies its recLSN even if the scan already has that page. Entries found only by the scan survive. Select [Dirty twice](index.html#twice) and **See merge →** for [the page case](dirty-twice.png). A write at 20, a page flush, then another write at 30 leave the scan at 20 and the checkpoint at 30. The merged recLSN is 30, so Redo begins at 30.
 
+### When does Analysis remove T1?
+
+[Watch Analysis read END 60 and then remove T1](lsn-60.mp4). In **Basic recovery**, select **See merge →**, then advance twice.
+
+1. **Read END** highlights WAL record 60 and looks up T1. Its row still has lastLSN 10 and UndoNxtLSN 10.
+2. **Remove T1** follows [Figure 10, page 124](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf#page=31). T2 stays at 40. A, B and C stay in the dirty page table. T1 committed, but A’s update might still be missing on disk.
+
+If a second crash leaves a completed rollback without its END, Analysis writes the missing record before deleting the row. Redo scans through that new END and skips it without reading a page.
+
 ### Redo and the recLSN lower bound
 
 [Watch the Redo and Undo comparisons](compare-lsns.mp4) or choose **Basic recovery → Redo**. The panel visits the dirty page table in the order Analysis added its entries. C starts the minimum at 40, A lowers it to 10, and B at 20 leaves it unchanged. The master record points Analysis to 30, but Redo needs to go back to **10** to recover A.
@@ -130,7 +139,7 @@ The transaction table shows the transaction’s state, lastLSN and UndoNxtLSN. S
 
 1. **[prevLSN](clr-prev.png)** links the new record to T2's previous log record. Copy T2’s current lastLSN (40) from the transaction table.
 2. **[UndoNxtLSN](clr-next.png)** tells Undo where to resume. Read prevLSN (20) from UPDATE 40, the record being undone.
-3. **[Update TT](undo-pointer.png)** restores C to 300 and appends CLR 200. Follow 200 into T2's lastLSN and 20 into its UndoNxtLSN. The page also takes pageLSN 200.
+3. **[Update TT](undo-pointer.png)** restores C to 300 and appends CLR 200. Following [Figure 12, page 127](https://people.csail.mit.edu/tdanford/6830papers/mohan-aries.pdf#page=34), the page and T2's lastLSN take the new log number 200. UPDATE 40's prevLSN supplies 20 to T2's UndoNxtLSN. CLR 200 stores the same pointer for a subsequent restart.
 
 | UPDATE being undone | New CLR | prevLSN from T2.lastLSN | UndoNxtLSN from UPDATE.prevLSN | T2 after append (lastLSN, UndoNxtLSN) |
 | --- | --- | --- | --- | --- |
@@ -249,5 +258,6 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.
 - `test/board.test.js` checks log placement, checkpoint and restart visibility, and the records discarded at each crash.
 - `sim/index.html`, `sim/ui.js` and `sim/ui.css` provide the interface and explanations.
-- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 6,829 restart steps across those configurations.
+- `test/animation-audit.cjs` samples the browser animations during normal execution, restart and crashes after a CLR or END. To run this optional test with Chrome installed, run `npm install --no-save --package-lock=false playwright`, then `node test/animation-audit.cjs` after the build.
+- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 6,999 restart steps across those configurations.
 - `test/scenarios.test.js` compares the five default examples against hand-computed TT and DPT entries, Redo decisions, Undo order and final values.

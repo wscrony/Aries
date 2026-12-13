@@ -84,6 +84,10 @@ test('A second crash after the final CLR writes only the missing END during Anal
   const initial=simulate(setup())
   const clrs=initial.filter(f=>f.op==='revert')
   assert.deepEqual(clrs.map(f=>[f.tt[2].last,f.tt[2].undoNxtLSN]),[[200,20],[210,0]])
+  const repeated=crashAgain(clrs[1],0)
+  const closing=repeated.find(f=>f.op==='classify').generated[0]
+  assert.equal(closing,220)
+  assert.ok(repeated.some(f=>f.phase===3&&f.op==='pass'&&f.lsn===closing))
   const resumed=crashAgain(clrs[0],0)
   assert.deepEqual(resumed.find(f=>f.op==='begin-undo').work,{2:20})
   const done=crashAgain(clrs[1],0)

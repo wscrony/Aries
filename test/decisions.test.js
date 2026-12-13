@@ -67,7 +67,7 @@ test('The comparison panel agrees with the recovery trace after repeated crashes
       }else if(d.kind==='min'){
         assert.equal(d.lsn,f.scanStart)
         const scan=trace.filter(step=>['apply','skip','pass'].includes(step.op))
-        assert.deepEqual(scan.map(step=>step.lsn),f.log.slice(0,f.cut).map(r=>r.lsn).filter(n=>d.lsn&&n>=d.lsn))
+        assert.deepEqual(scan.map(step=>step.lsn),f.log.map(r=>r.lsn).filter(n=>d.lsn&&n>=d.lsn))
       }else if(f.op!=='load'){
         assert.equal(d.rows.every(row=>row.pass===true),f.op==='apply')
       }

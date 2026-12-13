@@ -32,10 +32,10 @@ export function decisionFor(f,previous){
     // Each route is an actual field copy. A blank destination is a field
     // the draft has not read yet. Zero is a valid end-of-chain pointer.
     const routes=saved?[
-      {from:'LSN',value:clr.lsn,to:'lastLSN',old:before.last,result:after.last,
+      {from:'CLR '+clr.lsn+' · LSN',value:clr.lsn,to:'lastLSN',old:before.last,result:after.last,device:'lsn-'+clr.lsn,
         source:wal(clr.lsn)+' > b',target:tx(id)+' .last'},
-      {from:'UndoNxtLSN',value:clr.undoNxtLSN,to:'UndoNxtLSN',old:before.undoNxtLSN,result:after.undoNxtLSN,
-        source:wal(clr.lsn)+' .kind',target:tx(id)+' .undo-nxt'}
+      {from:'UPDATE '+n+' · prevLSN',value:update.prev,to:'UndoNxtLSN',old:before.undoNxtLSN,result:after.undoNxtLSN,
+        source:wal(n)+' .prev-lsn',target:tx(id)+' .undo-nxt',device:'lsn-'+n}
     ]:[
       {from:'T'+id+' · lastLSN',value:before.last,to:'prevLSN',result:clr.prev,
         source:tx(id)+' .last',target:'#clr-prev',device:'tt-'+id},
@@ -151,6 +151,9 @@ export function describe(f,previous){
         cue('TT · keep scan',added.length?'Add '+names(added):'Keep rows',tt,added.length?names(added):''),
         cue('DPT · use saved',list(Object.keys(saved.dpt)),dpt,list(Object.keys(saved.dpt)))]
     }
+    case 'read-end':
+      return [cue('Read '+lsn(n),'T'+id+' · END',wal(n)),
+        live[id]?cue('Find T'+id,'lastLSN '+live[id].last,tx(id),'T'+id):cue('Find T'+id,'No row yet',tt)]
     case 'register':
       return [cue('Read '+lsn(n),r.prev?'prevLSN '+r.prev:'No prevLSN',wal(n)+' .prev-lsn'),
         cue('T'+id+' · UndoNxtLSN',live[id].undoNxtLSN,tx(id)+' .undo-nxt',String(live[id].undoNxtLSN))]
@@ -159,8 +162,10 @@ export function describe(f,previous){
         cue('Page '+p,'recLSN '+pages[p],dirty(p),lsn(n))]
     case 'scan': {
       if(!id)return [fromLog(),cue('Keep scanning','Next record',file)]
-      if(!p)return [fromLog(),cue('T'+id,r.commit?'Committed':r.type==='END'?'Closed':r.type==='PREPARE'?'Prepared':'Rollback',
-        live[id]?tx(id):tt,lsn(n))]
+      if(r.type==='END')return [cue('Process '+lsn(n),'T'+id+' · END',wal(n)),
+        cue('Remove row','T'+id,tt,'END · T'+id),
+        cue('Keep DPT',list(Object.keys(pages)),dpt)]
+      if(!p)return [fromLog(),cue('T'+id,r.type==='PREPARE'?'Prepared':'Rollback',tx(id),lsn(n))]
       const next=live[id].undoNxtLSN
       const changed=next!==f.previousUndo
       const source=r.type==='CLR'?'CLR '+n:r.undoable===false?'Redo only':'Undoable UPDATE'
