@@ -20,6 +20,51 @@ const commit=r=>r.commit
 const logged=r=>r.tx?'T'+r.tx+' '+r.type:r.type
 const readMaster=f=>cue('Read master',f.master?lsn(f.master):'No pointer',master)
 
+// Build the comparison from the snapshot, including the bounds *before*
+// Redo raised recLSN or changed pageLSN. Playback never mutates a table.
+export function decisionFor(f,previous){
+  const {op,page:p,lsn:n}=f
+  if(op==='pass'){
+    const r=f.log.find(x=>x.lsn===n)
+    return {kind:'test',title:'Redo scan',rows:[
+      {label:'Redoable edit',value:r.type,pass:false,source:wal(n),device:'lsn-'+n}
+    ],lsn:n,result:f.nextLSN?'Next · LSN '+f.nextLSN:'End of scan',action:'Skip'}
+  }
+  const loading=f.phase===3&&op==='load'
+  if(op==='apply'||op==='skip'||loading){
+    const bound=previous.dpt[p]
+    const present=bound!==undefined
+    const candidate=present&&n>=bound
+    const onPage=candidate?(loading?f:previous).memory[p].lsn:null
+    const rows=[
+      {label:p+' in DPT',value:present?'recLSN '+bound:'Absent',pass:present,
+        device:present?'dpt-'+p:'dpt',source:present?dirty(p):dpt},
+      {label:'LSN ≥ recLSN',value:present?n+' ≥ '+bound:'Skipped',pass:present?candidate:null,
+        device:'lsn-'+n,source:wal(n)},
+      {label:loading?'Read pageLSN':'pageLSN < LSN',value:loading?onPage:candidate?onPage+' < '+n:'No page read',pass:candidate&&!loading?onPage<n:null,
+        device:'page-'+p,source:candidate?memory(p)+' .page-lsn':null}
+    ]
+    if(loading)return {kind:'test',title:'Fetch page '+p,rows,lsn:n,result:'pageLSN '+onPage,action:'Compare with'}
+    const result=op==='apply'?p+'  '+previous.memory[p].value+' → '+f.memory[p].value:
+      candidate?'Keep '+p+' = '+f.memory[p].value:'No page read'
+    return {kind:'test',title:'Redo test · '+p,rows,lsn:n,result,action:op==='apply'?'Replay':'Skip'}
+  }
+  const redo=op==='begin-redo'
+  const next=op==='end'||(['revert','follow'].includes(op)&&f.work[f.tx])
+  if(!redo&&op!=='begin-undo'&&!(next&&Object.keys(f.work).length))return null
+  // Only outstanding undo pointers participate. A prepared transaction
+  // may have a large lastLSN but cannot win this comparison.
+  let best=null
+  const rows=Object.entries(redo?f.dpt:f.work).map(([id,value])=>{
+    const before=best
+    best=before===null?value:redo?Math.min(before,value):Math.max(before,value)
+    return {label:redo?id:'T'+id,value,before,best,device:redo?'dpt-'+id:'tt-'+id,
+      source:redo?dirty(id):tx(id)+' .undo-nxt'}
+  })
+  return {kind:redo?'min':'max',title:redo?'Redo start':'Next undo',rows,lsn:best,
+    action:redo?'Scan WAL from':'Undo next',next:!!next}
+}
+
 export function describe(f,previous){
   const {op,page:p,tx:id,lsn:n,log,tt:live,dpt:pages}=f
   const r=log.find(x=>x.lsn===n)||f.buffer.find(x=>x.lsn===n)
@@ -110,6 +155,9 @@ export function describe(f,previous){
       return [cue('Check recLSN',list(Object.values(pages)),dpt),
         cue('Find minimum',lsn(n),dirty(Object.keys(pages).find(k=>pages[k]===n))),
         cue('Start Redo',lsn(n),wal(n),lsn(n),1)]
+    case 'pass':
+      return [fromLog(),cue('Page read','None',pool),
+        cue('Scan forward',f.nextLSN?lsn(f.nextLSN):'End of WAL',f.nextLSN?wal(f.nextLSN):file)]
     case 'load': {
       const value=f.disk[p].value
       const first=f.phase===0?
@@ -167,8 +215,9 @@ export function describe(f,previous){
     }
     case 'begin-undo':
       if(!queue.length)return [classify(),cue('Undo','No work',work)]
-      return [classify(),cue('Build ToUndo',list(queue),work,'UndoNxtLSN'),
-        cue('Pick largest',lsn(queue[0]),'#ram-meta [data-device="pending-'+queue[0]+'"]')]
+      return [cue('Compare UndoNxtLSN',list(Object.values(f.work)),tt),
+        cue('Maximum',lsn(queue[0]),'#ram-meta [data-device="pending-'+queue[0]+'"]'),
+        cue('Undo next',lsn(queue[0]),wal(queue[0]),lsn(queue[0]),1)]
     case 'follow': {
       const next=r.type==='CLR'?r.undoNxtLSN:r.prev
       return [fromLog(),cue(r.type==='CLR'?'UndoNxtLSN':'prevLSN',next?lsn(next):'End of chain',wal(n)+(r.type==='CLR'?' .kind':' > span:last-child')),

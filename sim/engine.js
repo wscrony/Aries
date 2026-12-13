@@ -245,9 +245,10 @@ export function simulate(config){
   if(unlogged&&schedule.at(-1)?.lsn===memory[editing].latch.lsn)
     schedule[count-1]={...schedule[count-1],unlogged:true}
   const record=lsn=>log.find(r=>r.lsn===lsn)
-  let phase=0
+  let phase=0,scanStart=null
   const add=(op,title,why,detail='',meta={})=>{
-    frames.push(clone({phase,op,title,why,detail,log,cut,memory,disk,slots,lru,tt,dpt,work,master,buffer,schedule,count,...meta}))
+    frames.push(clone({phase,op,title,why,detail,log,cut,memory,disk,slots,lru,tt,dpt,work,master,buffer,schedule,count,
+      ...(phase===3?{scanStart}:{}),...meta}))
   }
   const custom=config.cutoff!==scenarios[config.index].rows.length||buffer.length!==(scenarios[config.index].pending||0)||
     pages.some(p=>config.disk[p].lsn!==(scenarios[config.index].disk[p]??0))
@@ -383,14 +384,25 @@ export function simulate(config){
     {generated,closed,losers,prepared,redoLSN})
   phase=3
   const starts=Object.values(dpt)
-  const earliest=redoLSN
-  add('begin-redo',starts.length?'Begin Redo at LSN '+earliest:'No dirty pages to redo',
-    starts.length?'Start with the smallest recLSN. Replay missing page changes in log order, including unfinished transactions and compensation records.':'No page changes are missing according to the reconstructed table.',
-    starts.length?'min('+fmt(starts)+') = '+earliest+'   ·   Only UPDATE and CLR records change pages.':'The dirty page table is empty.',{lsn:starts.length?earliest:null})
-  for(const r of log.slice(0,cut)){
+  scanStart=redoLSN
+  add('begin-redo',starts.length?'Begin Redo at LSN '+scanStart:'No dirty pages to redo',
+    starts.length?'Compare every recLSN in the dirty page table. The smallest is '+scanStart+'. Scan the WAL forward from there.'+
+      (master&&scanStart<master?' This is earlier than the checkpoint at '+master+'.':''):'No page changes are missing according to the reconstructed table.',
+    starts.length?'min('+fmt(starts)+') = '+scanStart+'   ·   Only UPDATE and CLR records change pages.':'The dirty page table is empty.',{lsn:starts.length?scanStart:null})
+  for(const [index,r] of log.slice(0,cut).entries()){
     const {page:p,lsn,tx,type,after}=r
-    if(!p||r.redoable===false||!earliest||lsn<earliest)continue
+    if(!scanStart||lsn<scanStart)continue
     const tag={lsn,page:p,tx}
+    if(!p||r.redoable===false){
+      const nextLSN=index+1<cut?log[index+1].lsn:null
+      const info=type==='BEGIN_CKPT'?'This marker starts a checkpoint.':
+        type==='END_CKPT'?'Analysis already merged the checkpoint tables.':
+        type==='END'?'This record closes T'+tx+'.':
+        p?'This change is marked as non-redoable.':'This record carries no page update.'
+      add('pass','Pass '+type+' at LSN '+lsn,info+' Redo has no page to replay for this record.',
+        nextLSN?'Continue at LSN '+nextLSN+'.':'End of the WAL scan.',{...tag,nextLSN})
+      continue
+    }
     if(dpt[p]===undefined||lsn<dpt[p]){
       add('skip','Skip entry '+lsn+' without reading '+p,
         dpt[p]===undefined?'This page is absent from the dirty page table. The checkpoint already accounts for it.':

@@ -208,6 +208,11 @@ function render(){
   $('recrash').innerHTML=prior?icon('back')+'Original run':icon('flash',16)+(f.phase===0?'Crash now':'Crash again')
   updatePlay()
   leadIn=motion.show(f,trace[at-1],at,introduce?phaseIntro(f):'')
+  if(!$('decision-view').hidden&&matchMedia('(max-width:760px)').matches){
+    const box=$('workload').getBoundingClientRect()
+    if(box.top<0||box.bottom>$('explain').getBoundingClientRect().top)
+      $('workload').scrollIntoView({block:'start'})
+  }
   if(f.phase===0&&f.action&&matchMedia('(max-width:991px)').matches){
     const top=$('buffer-device').getBoundingClientRect().top
     const bottom=Math.max($('frames').getBoundingClientRect().bottom,$('live-tx').getBoundingClientRect().bottom)
@@ -346,7 +351,7 @@ function open(title,content,actions='',eyebrow='ARIES'){
 $('mohan').onclick=()=>{
   open('C. Mohan','<img class="author-photo" alt="Portrait of C. Mohan">'+
     '<p><b>'+$('inventor').querySelector('.bio').outerHTML+' is the main inventor of ARIES.</b> He presented the method in the 1992 paper with Don Haderle, Bruce Lindsay, Hamid Pirahesh and Peter Schwarz.</p>'+
-    '<p>This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.</p><p>'+$('credit').innerHTML+'</p>'+
+    '<p>This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.</p>'+
     '<a class="paper" target="_blank" rel="noopener noreferrer" href="https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging">View the paper at IBM Research ↗</a>',
     button('close','Close'),'Main inventor of ARIES')
   modal.querySelector('.author-photo').src=$('portrait').src
@@ -375,9 +380,11 @@ function guide(){
   <p>U means unprepared. P means prepared. Analysis writes a missing END only when a U transaction has UndoNxtLSN 0. Prepared transactions wait for a decision.</p>
   <a class="paper" href="https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 10, page 124 ↗</a>
   <h3>2 · Redo</h3><p>Start at the smallest recLSN. Ignore changes outside the dirty page table or before the page’s recLSN. Replay an update or CLR only if pageLSN is lower than the record’s LSN. Include unfinished work.</p>
+  <p>Select <b>Redo</b> to watch each candidate enter the running minimum. In Basic recovery, C starts at 40, A lowers the minimum to 10, and B leaves it at 10. The highlighted WAL row shows where scanning starts. Each Redo test uses the values before the decision. Select a comparison row to inspect its source, or press <b>S</b> to view the schedule.</p>
   <p>If the page already covers a candidate, raise its recLSN to <b>pageLSN + 1</b>. In Interrupted rollback, disk page A is at 40. Checking record 10 raises the bound to 41, so Redo skips record 40 without checking A again.</p>
   <a class="paper" href="https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 11, page 125 ↗</a>
   <h3>3 · Undo</h3><p>Start with the largest UndoNxtLSN among unprepared transactions. A CLR updates lastLSN to its own LSN and moves UndoNxtLSN back to the next record. Undo unfinished changes in reverse order, writing a compensation log record (CLR) for each reversal. A CLR points to the next record to visit and is never undone.</p>
+  <p>In <b>Interrupted rollback</b>, choose <b>Undo</b> to compare T2’s 20 with T3’s 40. The maximum is 40. After T3 closes, T2’s 20 is next.</p>
   <h3>Try an experiment</h3><p>Choose a crash point and saved versions with <b>Experiment</b>. During Undo, select <b>Crash again</b> after a CLR appears. Restart from the surviving log and disk, then use <b>Original run</b> to return.</p>
   <h3>Controls</h3><p>Space plays or pauses. Left and Right move one step. Home and End jump to the first and last steps. Scroll the WAL file or press [ and ] to browse the log. Inspect data opens the full list.</p>
   <h3>Model assumptions</h3><p>Each page holds one value. The log buffer holds up to three records. The log writer flushes a prefix for page writes, commits and scheduled log writes. During recovery, new records are flushed in the same step. Restart records use LSNs from 200 to keep them distinct from lost entries. Basic recovery copies the tables just after BEGIN_CKPT. Other scenarios copy them immediately before END_CKPT. This example omits page allocation, byte offsets, lock management and background writes during recovery.</p>`,button('close','Got it','primary'),'Field guide')

@@ -71,7 +71,7 @@ function navigation(){
   $('browse').lastElementChild.disabled=list.scrollTop>=max-1
 }
 
-function records(f,at){
+function records(f,at,decision){
   const n=f.buffer.length
   const meter='<i class="meter" aria-hidden="true">'+Array.from({length:logCapacity},(_,i)=>'<i class="'+(i<n?'used':'')+'"></i>').join('')+'</i>'
   $('buffer-size').innerHTML=key('buffer',meter+(f.phase===1?'Cleared':n+' / '+logCapacity+' pending'),n?'pending':'')
@@ -82,7 +82,8 @@ function records(f,at){
   const list=$('wal'),old=list.scrollTop
   list.innerHTML=f.log.map(r=>record(f,r,false)).join('')||none('No durable records yet')
   list.scrollTop=at&&f.phase!==1?old:0
-  const target=list.querySelector('.added:last-child')||list.querySelector('.on')
+  const start=f.op==='begin-undo'&&decision?.lsn
+  const target=start?list.querySelector('[data-record="'+start+'"]'):list.querySelector('.added:last-child')||list.querySelector('.on')
   reveal(list,target||(!at?list.lastElementChild:null))
   navigation()
 }
@@ -149,18 +150,59 @@ export function mergeTable(f){
   }
   return section('tt','TT · lastLSN')+section('dpt','DPT · recLSN')
 }
-function workload(f,at){
+function scanPath(f){
+  if(f.phase!==3||!f.scanStart)return ''
+  const buttons=f.log.slice(0,f.cut).map(({lsn})=>{
+    const state=lsn<f.scanStart?'excluded':lsn===f.lsn?'cursor':lsn<f.lsn?'passed':''
+    const note={excluded:'before Redo start',cursor:'current record',passed:'already scanned','':'ahead'}[state]
+    return key('lsn-'+lsn,lsn,state,'LSN '+lsn+', '+note)
+  })
+  return '<div class="scan-path" role="group" aria-label="Forward WAL scan"><span>WAL →</span>'+buttons.join('')+'</div>'
+}
+export function decisionTable(d){
+  const {rows,kind,lsn}=d
+  const min=kind==='min',test=kind==='test'
+  if(!rows.length)return '<div class="decision-empty"><b>'+(min?'DPT is empty':'ToUndo is empty')+
+    '</b><span>'+(min?'No starting LSN. Skip Redo.':'No unprepared changes to undo.')+'</span></div>'
+  const header=test?['Condition','Values','Pass?']:
+    [min?'Page':'Tx',min?'recLSN':'UndoNxtLSN',min?'Minimum so far':'Maximum so far']
+  const scale=test?1:Math.max(...rows.map(row=>row.value))
+  const body=rows.map(r=>{
+    if(test){
+      const status=r.pass===null?'unused':r.pass?'yes':'no'
+      return key(r.device,'<span>'+r.label+'</span><span>'+r.value+'</span><b>'+(r.pass===null?'—':r.pass?'Yes':'No')+'</b>',
+        'decision-row '+status)
+    }
+    const change=r.before===null?'Start '+r.best:r.before===r.best?'Keep '+r.best:r.before+' → '+r.best
+    return key(r.device,'<span>'+r.label+'</span><span><b>'+r.value+'</b><i style="--fraction:'+r.value/scale+'"></i></span><span>'+change+'</span>',
+      'decision-row'+(r.value===lsn?' winner':''))
+  }).join('')
+  const formula=test?d.result:kind+'('+rows.map(r=>r.value).join(', ')+')'
+  return '<div class="decision-head">'+cols(header)+'</div><div class="decision-rows">'+body+'</div>'+
+    key('lsn-'+lsn,'<span>'+formula+'</span><b>'+d.action+' LSN '+lsn+' ›</b>','decision-result')
+}
+function workload(f,at,decision){
+  const title=f.merge?'Checkpoint merge':decision?.title
   $('workload').classList.toggle('merging',!!f.merge)
-  $('workload').setAttribute('aria-label',f.merge?'Checkpoint merge':'Workload replay')
+  $('workload').classList.toggle('deciding',!!decision)
+  $('workload').setAttribute('aria-label',title||'Workload replay')
   $('merge-view').hidden=!f.merge
   $('merge-view').innerHTML=f.merge?mergeTable(f):''
-  $('schedule-grid').hidden=!!f.merge
-  $('schedule-title').textContent=f.merge?'Checkpoint merge':'Transaction schedule'
-  $('schedule').title=f.merge?'Open transaction schedule (S)':'Open full transaction schedule (S)'
+  $('decision-view').hidden=!decision
+  $('decision-view').className=decision?.kind||''
+  $('decision-view').innerHTML=decision?scanPath(f)+decisionTable(decision):''
+  const cursor=$('decision-view').querySelector('.cursor')
+  if(cursor){
+    const path=cursor.parentElement
+    path.scrollLeft=Math.max(0,cursor.offsetLeft+cursor.offsetWidth+12-path.clientWidth)
+  }
+  $('schedule-grid').hidden=!!title
+  $('schedule-title').textContent=title||'Transaction schedule'
+  $('schedule').title='Open full transaction schedule (S)'
   const ids=transactionIds(f.schedule)
   $('workload').classList.toggle('with-checkpoint',f.schedule.some(op=>!op.tx))
   $('workload').style.setProperty('--txs',Math.max(ids.length,1))
-  $('ops-count').textContent=f.merge?'Schedule':f.schedule.length>9?f.schedule.length+' ops':''
+  $('ops-count').textContent=title?'Schedule':f.schedule.length>9?f.schedule.length+' ops':''
   $('event-head').innerHTML='<span>#</span>'+(ids.map(tx).join('')||'<span>Operation</span>')+'<span>LSN</span>'
   const list=$('events'),old=list.scrollTop
   list.innerHTML=f.schedule.map((r,i)=>{
@@ -212,12 +254,12 @@ export function createBoard(activate,icon){
   board.addEventListener('focusin',e=>highlight(e.target))
   board.addEventListener('focusout',()=>highlight(null))
   return {
-    show(f,at){
+    show(f,at,decision){
       registers(f)
-      records(f,at)
+      records(f,at,decision)
       copies(f)
       recoveryTables(f)
-      workload(f,at)
+      workload(f,at,decision)
     },
     scrollLog(direction){
       const list=$('wal')

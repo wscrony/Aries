@@ -2,8 +2,6 @@
 
 This simulator brings to life the ARIES recovery algorithm pioneered by [C. Mohan](https://en.wikipedia.org/wiki/C._Mohan).
 
-**Developed by [Wook-Shin Han](https://wscrony.github.io/) & Codex**
-
 Open **Basic recovery** and select **See merge →** beside the transaction table. The log says T2 updated C at LSN 40. The checkpoint still has T2 at 20 and no entry for C. Which values should survive restart analysis?
 
 [Watch T2 link its updates](write-40.mp4) · [See the merge](checkpoint-merge.png) · [Watch the walkthrough](checkpoint-walkthrough.mp4) · [Read Figure 10 in Mohan et al. (1992), p. 124](https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31)
@@ -104,11 +102,23 @@ The rules differ by table. An existing transaction keeps its entire scanned row.
 
 ### Redo and the recLSN lower bound
 
+[Watch the Redo and Undo comparisons](compare-lsns.mp4) or choose **Basic recovery → Redo**. The panel visits the dirty page table in the order Analysis added its entries. C starts the minimum at 40, A lowers it to 10, and B at 20 leaves it unchanged. The master record points Analysis to 30, but Redo needs to go back to **10** to recover A.
+
+![The running minimum moves from 40 to 10, then stays at 10](redo-start.png)
+
+Follow the highlighted number along the WAL. Select any number to inspect the record. Checkpoint and transaction markers have no page to replay. For a page update or CLR, Redo checks the DPT entry and the record's LSN against recLSN before looking at pageLSN. In **Checkpoint**, record 30 is below C’s recLSN of 70, so the panel shows **No page read**.
+
 In **Basic recovery**, Redo finds page B at pageLSN 20 when it examines record 20. It leaves B at 260 and raises the DPT entry from 20 to **21**. The [Figure 11 rule](https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32) sets recLSN to pageLSN + 1. A bound can fall between log records. Select B in the dirty page table to open the disk version’s log record at 20.
 
 In **Interrupted rollback**, A is already at 40 when Redo examines 10. Raising recLSN to 41 lets Redo skip record 40 without another page check. For C, the bound rises from 50 to 51. CLR 70 still passes that test and restores C to 300. If Undo later changes a clean page, its new CLR starts a fresh dirty interval.
 
+![Record 20 passes the DPT checks but fails the pageLSN test, so Redo keeps B at 260](redo-test.png)
+
 ### Follow UndoNxtLSN
+
+Select **Interrupted rollback → Undo**. T2's latest record is CLR 70, but its next undo pointer is 20. The panel compares T2's 20 with T3's 40 and selects the larger pointer. After T3 finishes, only T2's 20 remains. Use **Replay step** to repeat the comparison or **S** to see the full transaction schedule.
+
+![The next undo is the larger of the two UndoNxtLSN values](undo-maximum.png)
 
 The transaction table shows the transaction’s state, lastLSN and UndoNxtLSN. Select a transaction to follow either pointer. U means unprepared. P means prepared and awaiting a decision. The schedule calls the commit operation **Commit**. Its log record is **END · commit**. An END removes the transaction. Analysis writes a missing END only for a U transaction whose UndoNxtLSN is zero.
 
@@ -215,9 +225,10 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/engine.js` generates the log, normal execution, recovery snapshots and restart branches.
 - `sim/steps.js` derives the numbered explanations from the previous and current snapshots.
 - `sim/motion.js` animates the linked records and page values independently of recovery state.
+- `test/decisions.test.js` checks the running minimum, the Redo scan and skip conditions, and the next Undo choice after crashes.
 - `test/steps.test.js` checks the explanations across scenarios, restarts, checkpoint publication and partial log flushes.
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.
 - `test/board.test.js` checks log placement, checkpoint and restart visibility, and the records discarded at each crash.
 - `sim/index.html`, `sim/ui.js` and `sim/ui.css` provide the interface and explanations.
-- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 5,312 restart steps across those configurations.
+- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 5,816 restart steps across those configurations.
 - `test/scenarios.test.js` compares the five default examples against hand-computed TT and DPT entries, Redo decisions, Undo order and final values.

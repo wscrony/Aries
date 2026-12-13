@@ -1,4 +1,4 @@
-import {describe} from './steps.js'
+import {describe,decisionFor} from './steps.js'
 
 const $=id=>document.getElementById(id)
 const ns='http://www.w3.org/2000/svg'
@@ -229,29 +229,68 @@ export function createMotion(board){
       root.querySelectorAll('#wal .added').forEach((row,i)=>reveal(row,when+i*90))
     }
   }
-  function mark(target,i){
+  // Reveal the running minimum/maximum one row at a time. Wait for the
+  // final comparison before sending the selected LSN to the WAL.
+  function compare(d){
+    if(!d?.rows.length)return 0
+    const panel=$('decision-view'),test=d.kind==='test'
+    const start=d.next?beat(2)+370:beat(0)
+    const gap=test?675:920
+    for(const [i,r] of d.rows.entries()){
+      const t=start+gap*i
+      const line=panel.querySelector('.decision-rows').children[i]
+      reveal(line,t)
+      const bar=line.querySelector('i')
+      if(bar)animate(bar,[{transform:'scaleX(0)'},{transform:'scaleX(1)'}],t,460,soft)
+      reveal(line.lastElementChild,t+360)
+      const cell=r.source&&resolved(r.source)
+      if(cell&&r.pass!==null){
+        const flash=[{backgroundColor:'transparent'},{backgroundColor:'var(--flash)',offset:.2},
+          {backgroundColor:'var(--flash)',offset:.75},{backgroundColor:'transparent'}]
+        animate(cell,flash,t-80,gap)
+        animate(line,flash,t-80,gap)
+      }
+    }
+    const done=start+gap*d.rows.length
+    const result=panel.querySelector('.decision-result')
+    reveal(result,done)
+    const cursor=panel.querySelector('.cursor')
+    if(cursor){
+      const at=test?start:done+1050
+      reveal(cursor,at)
+      animate(cursor,[{transform:'scale(.85)'},{transform:'scale(1.15)',offset:.5},{transform:'scale(1)'}],at,370,soft)
+    }
+    if(test)return 0
+    animate(panel.querySelector('.winner'),[
+      {boxShadow:'none',color:'var(--ink)'},{boxShadow:'inset 3px 0 var(--accent)',color:'var(--accent)'}
+    ],done-100,280)
+    return Math.max(0,done-beat(1))
+  }
+  function mark(target,i,time){
     if(!target)return
     if(!target.hasAttribute('data-cue'))target.dataset.cue=i+1
-    animate(target,[{'--arrived':0},{'--arrived':1}],beat(i)-140,180)
+    animate(target,[{'--arrived':0},{'--arrived':1}],time-140,180)
     if(!target.parentElement.classList.contains('line')){
       animate(target,[{backgroundColor:'transparent'},{backgroundColor:'var(--flash)',offset:.27},
-        {backgroundColor:'var(--cue-bg)'}],beat(i)-120,930)
+        {backgroundColor:'var(--cue-bg)'}],time-120,930)
     }
   }
   function show(f,prev,at,intro){
     clear()
     leadIn=0
     const cues=describe(f,prev)
+    const decision=decisionFor(f,prev)
     const clones=departing(f,prev,at)
-    board.show(f,at)
+    board.show(f,at,decision)
     leadIn=introduce(intro)
     guide.innerHTML=cues.map((c,i)=>'<li><i>'+(i+1)+'</i><span>'+c.label+'</span><strong>'+c.value+'</strong></li>').join('')
     const targets=cues.map(c=>resolved(c.target))
     disappear(f,clones)
+    const extra=compare(decision)
     for(const [i,c] of cues.entries()){
       const item=guide.children[i]
-      const t=beat(i)
-      mark(targets[i],i)
+      const t=beat(i)+(i&&!decision?.next?extra:0)
+      mark(targets[i],i,t)
       animate(item,[{opacity:.55,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],t-120,380,soft)
       animate(item.firstElementChild,[{transform:'scale(.9)'},{transform:'scale(1.24)',offset:.45},{transform:'scale(1)'}],t-100,450,soft)
       if(c.carry)transfer(targets[c.from],targets[i],c.carry,t)
@@ -259,7 +298,7 @@ export function createMotion(board){
     }
     // Measure the value after its cue has sized the highlighted cell.
     changes(f,prev)
-    return leadIn
+    return leadIn+(reduced.matches?0:extra)
   }
   function finish(){
     for(const a of tracks)a.finish()
