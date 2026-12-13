@@ -97,8 +97,10 @@ export function operationState(f,i){
   const event=f.schedule[i]
   if(i>=f.count)return 'Upcoming'
   if(event.op==='R')return 'Read'
+  if(event.unlogged)return 'Unlogged'
   if(f.buffer.some(r=>r.lsn===event.lsn))return 'Buffered'
   if(f.log.some(r=>r.lsn===event.lsn))return 'Durable'
+  if(f.memory[event.page]?.latch?.lsn===event.lsn)return 'Updating'
   return 'Lost'
 }
 export function setup(index=0,cutoff,writes=scenarios[index].disk,pending){
@@ -236,6 +238,12 @@ export function simulate(config){
   const {log,memory,disk,slots,lru,tt,dpt,master,buffer=[]}=pool
   const work={},frames=[],cut=log.length
   const schedule=config.schedule.slice(0,config.count),count=schedule.length
+  // A crash can interrupt a latched edit before the logger is called.
+  // Its planned LSN is only a teaching aid in the workload, never a WAL entry.
+  const editing=pages.find(p=>memory[p]?.latch)
+  const unlogged=editing&&!buffer.some(r=>r.lsn===memory[editing].latch.lsn)
+  if(unlogged&&schedule.at(-1)?.lsn===memory[editing].latch.lsn)
+    schedule[count-1]={...schedule[count-1],unlogged:true}
   const record=lsn=>log.find(r=>r.lsn===lsn)
   let phase=0
   const add=(op,title,why,detail='',meta={})=>{
@@ -247,6 +255,9 @@ export function simulate(config){
     add('restart','Another crash interrupts recovery',
       'The current buffer will disappear again. Every log record written so far, including compensation records, is durable.',
       'Use Next to crash at this exact point.')
+  }else if(editing){
+    add('before','Page '+editing+' is still X-latched',
+      'The change is in memory. '+(unlogged?'Its log record has yet to be appended.':'Its log record is still in the log buffer.')+' The page cannot be flushed.')
   }else if(buffer.length){
     const commit=buffer.find(r=>r.commit)
     const warning=commit?'T'+commit.tx+' is waiting for its commit END to reach disk. A crash now discards it.':'A crash now discards all pending records.'
@@ -282,6 +293,7 @@ export function simulate(config){
   const lost=buffer.splice(0)
   for(const obj of [memory,tt,dpt])for(const k of Object.keys(obj))delete obj[k]
   add('crash','Memory disappears. Disk survives.',
+    unlogged?'The edit to '+editing+' disappeared before its log record was appended. The disk page is unchanged.'+(lost.length?' Buffered LSN '+lost.join(', ')+' also disappeared.':''):
     lost.length?'The crash erased buffered LSN '+lost.map(r=>r.lsn).join(', ')+'. '+(lost.some(r=>r.commit)?'A pending commit END was lost. Recovery must undo any earlier unfinished changes that survived.':'Only records in the WAL file participate in recovery.'):
     'The buffer pool, log buffer and recovery tables vanish. The data pages, master record and write-ahead log stay on disk.',
     master?'The master record points to the checkpoint beginning at LSN '+master+'.':log.length?'Analysis will start at the first saved record, LSN '+log[0].lsn+'.':'The WAL file is empty.',
@@ -520,38 +532,46 @@ export function writeFrames(config){
     if(type==='UPDATE'&&schedule[count]?.op==='R')read()
     else if(p)fetchPage(pool,p,add,'Use the cached copy of '+p+'.',{tx})
     if(schedule[count]?.lsn===lsn)tag.event=count++
-    const linked=type==='UPDATE'&&r.prev!==0
-    buffer.push(r)
-    // One write, two observable states. Copy the old log tail before
-    // track() advances it. The new record is still volatile in both states.
-    if(linked){
-      add('copy-prev','Copy T'+tx+'’s lastLSN into record '+lsn,
-        'T'+tx+'’s previous record is '+r.prev+'. Copy that number into prevLSN of the new UPDATE in the log buffer. T'+tx+' still points to '+r.prev+'.',
-        'LSN '+lsn+' · Write '+p,{...tag,action:'Copy prevLSN'})
-    }
-    if(p){
-      track(tt,r)
-      memory[p]={value:after,lsn};dpt[p]??=lsn
-    }else if(r.commit)tt[tx]={...tt[tx],pending:true,last:lsn}
-    else if(tx)track(tt,r)
     const commit=r.commit
-    const during=p&&cp&&lsn>cp.begin&&lsn<cp.lsn
-    if(linked){
-      add('advance-last','T'+tx+' · lastLSN '+r.prev+' → '+lsn,
-        'Record '+lsn+' keeps prevLSN '+r.prev+'. Set lastLSN and UndoNxtLSN to '+lsn+' and update '+p+' to '+after+'.'+
-          (during&&cp.early?' The checkpoint copies stay frozen.':''),
-        'LSN '+lsn+' · Write '+p,{lsn,tx,page:p,action:'Advance lastLSN'})
-    }else if(type==='CLR'){
-      add('buffer','T'+tx+' rolls back its change to '+p,
-        'Restore '+p+' to '+after+' and buffer CLR '+lsn+'. It records the reversal of LSN '+r.undo+'. UndoNxtLSN points to '+r.undoNxtLSN+' for the next rollback step.',
-        'CLR '+lsn+'   ·   prevLSN '+r.prev+'   ·   UndoNxtLSN '+r.undoNxtLSN,tag)
-    }else add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
-      during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. '+(cp.early?'The table copies are already frozen. Only the scan will see this update.':'The checkpoint will capture this change.'):
-      p?'The value changes from '+r.before+' to '+after+'. Keep LSN '+lsn+' in memory until a log flush. The page must wait for this record before it can reach disk.':
-      type==='BEGIN_CKPT'?'The checkpoint begins at LSN '+lsn+'. Transactions can keep working while the recovery tables are captured.':
-      type==='END_CKPT'?(r.early?'Write the earlier table copies into END_CKPT. T2 is still at 20 and C is missing. Compare this buffered record with live memory.':'Copy both tables into END_CKPT. This log record is still in memory.'):
-      commit?'T'+tx+' has an END record in memory. Its commit succeeds only after this record reaches the WAL file.':'Record '+lsn+' is still in memory. A crash now would discard it.',
-      'Buffered LSN '+buffer.map(x=>x.lsn).join(', ')+'   ·   flushedLSN '+(log.at(-1)?.lsn||0),tag)
+    if(p){
+      // Mohan et al. §§4.4 and 5.1. This timeline serializes log appends, so
+      // the next LSN at fix time is the LSN this update will actually get.
+      // No other writer, flush or eviction runs inside this X-latched interval.
+      const step={lsn,tx,page:p}
+      const firstDirty=dpt[p]===undefined
+      dpt[p]??=lsn
+      memory[p]={value:after,lsn:memory[p].lsn,latch:{tx,lsn,before:r.before}}
+      add('edit-page','T'+tx+' changes '+p+' in the buffer pool',
+        'Pin '+p+' and take its exclusive latch. '+(type==='CLR'?'Restore '+p+' to '+after+' to undo LSN '+r.undo+'. ':'Change '+r.before+' to '+after+'. ')+
+        'The latch protects the edit until logging finishes. The page cannot flush yet.',
+        'In memory · §5.1',{...tag,action:'Edit '+p,firstDirty})
+
+      buffer.push(r)
+      const linked=type==='UPDATE'&&r.prev!==0
+      const title=linked?'Copy T'+tx+'’s lastLSN into record '+lsn:'Append '+type+' '+lsn+' to the log buffer'
+      const why=linked?'Copy '+r.prev+' from T'+tx+'’s lastLSN into prevLSN of the new UPDATE. '+p+' already holds '+after+' under the latch. The log is still in memory.':
+        type==='CLR'?'CLR '+lsn+' records the reversal of LSN '+r.undo+'. Copy lastLSN '+r.prev+' into prevLSN. UndoNxtLSN points to '+r.undoNxtLSN+'.':
+        'This is T'+tx+'’s first record, so it has no prevLSN. '+p+' stays X-latched while the logger assigns LSN '+lsn+'. The WAL file is unchanged.'
+      add(linked?'copy-prev':'append-page',title,why,'In memory · §5.1',
+        {...step,action:linked?'Copy prevLSN':'Log '+type})
+
+      track(tt,r)
+      memory[p]={value:after,lsn}
+      const during=cp&&lsn>cp.begin&&lsn<cp.lsn
+      add('advance-last',linked?'T'+tx+' · lastLSN '+r.prev+' → '+lsn:'Set pageLSN and lastLSN to '+lsn,
+        'Set '+p+'’s pageLSN and T'+tx+'’s lastLSN to '+lsn+'. Release the latch and unpin '+p+'. '+
+        (during&&cp.early?'The checkpoint copies stay frozen. ':'')+'WAL must reach disk through '+lsn+' before '+p+' can flush.',
+        'In memory · §5.1',{...step,action:'Set LSNs'})
+    }else{
+      buffer.push(r)
+      if(commit)tt[tx]={...tt[tx],pending:true,last:lsn}
+      else if(tx)track(tt,r)
+      add('buffer',commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
+        type==='BEGIN_CKPT'?'The checkpoint begins at LSN '+lsn+'. Transactions can keep working while the recovery tables are captured.':
+        type==='END_CKPT'?(r.early?'Write the earlier table copies into END_CKPT. T2 is still at 20 and C is missing. Compare this buffered record with live memory.':'Copy both tables into END_CKPT. This log record is still in memory.'):
+        commit?'T'+tx+' has an END record in memory. Its commit succeeds only after this record reaches the WAL file.':'Record '+lsn+' is still in memory. A crash now would discard it.',
+        'Buffered LSN '+buffer.map(x=>x.lsn).join(', ')+'   ·   flushedLSN '+(log.at(-1)?.lsn||0),tag)
+    }
     if(i>=source.length-pending)continue
     const beforeSnapshot=cp&&lsn<cp.lsn
     if(p){

@@ -48,15 +48,17 @@ test('Analysis shows the first durable record until the master pointer is publis
 test('Normal execution animates the link into prevLSN and the new LSN back to the same TT cell',()=>{
   const trace=writeFrames(setup())
   const i=trace.findIndex(f=>f.op==='copy-prev'&&f.lsn===40)
+  const edit=describe(trace[i-1],trace[i-2])
+  assert.deepEqual(edit.map(c=>c.value),['Page C','300 → 340','recLSN 40'])
   const copy=describe(trace[i],trace[i-1])
   const advance=describe(trace[i+1],trace[i])
   const tail='#live-tx [data-device="tt-2"] .last'
   assert.deepEqual(copy.map(c=>c.target),[tail,'#volatile-log [data-record="40"] .prev-lsn'])
   assert.equal(copy[1].carry,'20')
-  assert.deepEqual(advance.map(c=>c.target),['#volatile-log [data-record="40"] > b',tail,'#frames [data-pg="C"]'])
+  assert.deepEqual(advance.map(c=>c.target),['#volatile-log [data-record="40"] > b',tail,'#frames [data-pg="C"] .page-lsn'])
   assert.equal(advance[1].carry,'40')
   assert.equal(advance[1].value,'20 → 40')
-  assert.equal(advance[2].value,'300 → 340')
+  assert.equal(advance[2].value,'0 → 40')
 })
 test('A scan, replay, skip and reversal each display the concrete decision',()=>{
   const trace=simulate(setup())

@@ -74,8 +74,10 @@ test('A bound between log records lets later changes through, including a CLR',(
 test('A CLR written to disk before the crash never becomes a second undo target',()=>{
   const c=setup(2,7,{C:70})
   const writes=writeFrames(c)
-  const staged=writes.find(f=>f.op==='buffer'&&f.lsn===70)
-  assert.equal(staged.tt[2].undoNxtLSN,20)
+  const staged=writes.find(f=>f.op==='append-page'&&f.lsn===70)
+  assert.equal(staged.tt[2].undoNxtLSN,50)
+  assert.equal(staged.buffer.at(-1).undoNxtLSN,20)
+  assert.equal(writes.find(f=>f.op==='advance-last'&&f.lsn===70).tt[2].undoNxtLSN,20)
   assert.match(staged.why,/CLR 70/)
   const saved=writes.find(f=>f.op==='flush'&&f.page==='C')
   assert.match(saved.why,/UndoNxtLSN 20/)

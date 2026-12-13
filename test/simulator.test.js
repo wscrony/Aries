@@ -29,12 +29,21 @@ function verifyPool(f){
   for(const p of resident){
     assert.ok(f.disk[p]&&f.disk[p]!==f.memory[p])
     assert.ok(f.memory[p].lsn>=f.disk[p].lsn)
-    if(f.memory[p].lsn===f.disk[p].lsn)assert.equal(f.memory[p].value,f.disk[p].value)
+    const m=f.memory[p]
+    if(m.latch){
+      assert.equal(f.phase,0)
+      assert.ok(m.latch.lsn>m.lsn)
+      assert.ok(m.latch.lsn>(f.log.at(-1)?.lsn??0))
+      assert.ok(f.dpt[p]<=m.latch.lsn)
+      const r=f.schedule.find(r=>r.lsn===m.latch.lsn)||f.buffer.find(r=>r.lsn===m.latch.lsn)
+      if(r)assert.equal(m.value,r.after)
+    }
+    if(m.lsn===f.disk[p].lsn)assert.equal(m.latch?.before??m.value,f.disk[p].value)
   }
   for(const [p,v] of Object.entries(f.disk)){
     assert.equal(v.value,v.lsn?f.log.find(r=>r.lsn===v.lsn&&r.page===p)?.after:base[p])
     const m=f.memory[p]
-    if(m)assert.equal(m.value,m.lsn?all.find(r=>r.lsn===m.lsn&&r.page===p)?.after:base[p])
+    if(m)assert.equal(m.latch?.before??m.value,m.lsn?all.find(r=>r.lsn===m.lsn&&r.page===p)?.after:base[p])
   }
 }
 function verify(trace,wanted){
@@ -199,6 +208,10 @@ test('Transaction pointers identify records and page bounds identify records or 
       }
       for(const [p,rec] of Object.entries(f.dpt)){
         if(records.some(r=>r.page===p&&r.lsn===rec))continue
+        if(f.memory[p]?.latch?.lsn===rec){
+          assert.equal(f.op,'edit-page')
+          continue
+        }
         assert.ok(f.phase>=3)
         assert.equal(rec,f.disk[p].lsn+1)
         assert.ok(f.log.some(r=>r.lsn===rec-1&&r.page===p))
@@ -308,43 +321,65 @@ test('A page eviction forces only the WAL through that page, leaving COMMIT pend
     verify(simulate({...e,index:0,cutoff:7}),{...base,A:150})
   }
 })
-test('T2 copies lastLSN 20 into record 40 before advancing its log tail and changing C',()=>{
+test('Section 5.1 changes C before logging, then publishes pageLSN and lastLSN together',()=>{
   const trace=writeFrames(setup())
-  const i=trace.findIndex(f=>f.op==='copy-prev'&&f.lsn===40)
-  const [read,copy,advance]=trace.slice(i-1,i+2)
+  const i=trace.findIndex(f=>f.op==='edit-page'&&f.lsn===40)
+  const [read,edit,copy,advance]=trace.slice(i-1,i+3)
   assert.equal(read.tt[2].last,20)
   assert.equal(read.memory.C.value,300)
-  assert.equal(copy.schedule[copy.event].lsn,40)
-  assert.deepEqual(copy.tt,read.tt)
-  assert.deepEqual(copy.memory,read.memory)
-  assert.deepEqual(copy.dpt,read.dpt)
+  assert.equal(edit.schedule[edit.event].lsn,40)
+  assert.deepEqual(edit.memory.C,{value:340,lsn:0,latch:{tx:2,lsn:40,before:300}})
+  assert.deepEqual(edit.buffer,[])
+  assert.equal(edit.dpt.C,40)
+  assert.deepEqual(edit.tt,read.tt)
+  assert.equal(copy.op,'copy-prev')
+  assert.deepEqual(copy.tt,edit.tt)
+  assert.deepEqual(copy.memory,edit.memory)
+  assert.deepEqual(copy.dpt,edit.dpt)
   assert.equal(copy.buffer.length,1)
   assert.equal(copy.buffer[0].prev,read.tt[2].last)
   assert.equal(copy.buffer[0].lsn,40)
   assert.equal(advance.op,'advance-last')
-  assert.equal(advance.count,copy.count)
   assert.deepEqual(advance.buffer,copy.buffer)
   assert.deepEqual(advance.tt[2],{state:'U',last:40,undoNxtLSN:40})
   assert.deepEqual(advance.memory.C,{value:340,lsn:40})
-  assert.equal(advance.dpt.C,40)
-  for(const f of [copy,advance]){
+  for(const f of [edit,copy,advance]){
     assert.deepEqual(f.log,read.log)
     assert.deepEqual(f.disk,read.disk)
-    assert.deepEqual(simulate({...f,index:0,cutoff:f.log.length})[1].lost,[40])
+    const crash=simulate({...f,index:0,cutoff:f.log.length})[1]
+    assert.deepEqual(crash.lost,f===edit?[]:[40])
+    assert.equal(operationState(crash,edit.event),f===edit?'Unlogged':'Lost')
+    assert.ok(!crash.log.some(r=>r.lsn===40))
+    assert.equal(crash.disk.C.value,300)
   }
 })
 
-test('Only updates with a predecessor split the write into two steps',()=>{
+test('All forward updates and normal CLRs hold the latch across their log append',()=>{
   for(const [index] of scenarios.entries()){
     const trace=writeFrames(setup(index))
-    const expectedLinks=records(index).filter(r=>r.type==='UPDATE'&&r.prev)
-    const copies=trace.filter(f=>f.op==='copy-prev')
-    assert.deepEqual(copies.map(f=>f.lsn),expectedLinks.map(r=>r.lsn))
-    for(const f of copies){
-      const next=trace[trace.indexOf(f)+1]
-      assert.equal(f.buffer.at(-1).prev,f.tt[f.tx].last)
-      assert.equal(next.tt[f.tx].last,f.lsn)
-      assert.deepEqual(next.buffer,f.buffer)
+    for(const r of records(index).filter(r=>r.page)){
+      const i=trace.findIndex(f=>f.op==='edit-page'&&f.lsn===r.lsn)
+      assert.ok(i>0)
+      const [before,edit,append,done]=trace.slice(i-1,i+3)
+      const p=r.page
+      assert.deepEqual(edit.buffer,before.buffer)
+      assert.equal(edit.memory[p].value,r.after)
+      assert.equal(edit.memory[p].lsn,before.memory[p].lsn)
+      assert.equal(edit.memory[p].latch.before,r.before)
+      assert.equal(edit.dpt[p],before.dpt[p]??r.lsn)
+      assert.deepEqual(edit.memory,append.memory)
+      assert.deepEqual(append.tt,before.tt)
+      assert.equal(append.buffer.at(-1).prev,before.tt[r.tx]?.last??0)
+      assert.equal(append.buffer.at(-1).lsn,r.lsn)
+      assert.deepEqual(done.buffer,append.buffer)
+      assert.deepEqual(done.memory[p],{value:r.after,lsn:r.lsn})
+      assert.equal(done.tt[r.tx].last,r.lsn)
+      assert.equal(done.tt[r.tx].undoNxtLSN,r.type==='CLR'?r.undoNxtLSN:r.lsn)
+      for(const f of [edit,append,done]){
+        assert.deepEqual(f.disk,before.disk)
+        assert.deepEqual(f.log,before.log)
+        assert.throws(()=>readPage(f,'D'))
+      }
     }
   }
 })
@@ -364,6 +399,10 @@ test('Every schedule cell maps to one operation and reads generate no log record
         assert.deepEqual(f.buffer,trace[n-1].buffer)
         assert.equal(operationState(f,f.event),'Read')
         assert.equal(f.page,event.page)
+      }else if(event.op==='W'){
+        assert.equal(f.op,'edit-page')
+        assert.equal(operationState(f,f.event),'Updating')
+        assert.equal(operationState(trace[n+1],f.event),'Buffered')
       }else{
         assert.equal(f.buffer.at(-1).lsn,event.lsn)
         assert.equal(operationState(f,f.event),'Buffered')

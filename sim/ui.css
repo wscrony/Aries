@@ -142,7 +142,10 @@ main{padding:0 var(--pad) var(--gap)}
 .event-line>:first-child,.read-only{color:#6c7b8e;font-size:calc(var(--sz) - 2px)}
 .operation{font:550 calc(var(--sz) - 1px)/1.2 Space,sans-serif;letter-spacing:-.01em}
 .record-state::before{width:6px;height:6px;background:#169c81;margin-right:6px}
-.Buffered .record-state::before{background:#e39025}
+.Buffered .record-state::before,.Updating .record-state::before{background:#e39025}
+.latched,.Updating .record-state,.op-status.Updating{color:var(--amber)}
+.latched{font:650 calc(var(--sz) - 1px) Space,sans-serif}
+.Unlogged .operation,.op-status.Unlogged{color:var(--red)}
 .Lost .record-state{text-decoration:line-through;color:var(--red)}
 .Lost .record-state::before{background:var(--red)}
 .Upcoming .record-state::before{background:#c2cbd6}
@@ -623,13 +626,14 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 }
 
 /* The portrait also opens the paper reference without interrupting the board. */
-#mohan{padding:0 9px;gap:9px;text-align:left;margin-left:6px;height:46px}
+#inventor{display:flex;align-items:center;gap:8px;margin-left:14px;font:600 14px/1.2 Space,sans-serif;white-space:nowrap}
+#mohan{padding:0;height:46px}
 #portrait{width:38px;height:38px;border-radius:50%;border:1px solid var(--edge);object-fit:cover;object-position:50% 15%}
-#mohan small{display:block;font-size:11px;margin-top:2px;color:var(--muted);font-weight:500}
+#inventor small{display:block;font-size:11px;margin-top:2px;color:var(--muted);font-weight:500}
 .author-photo{display:block;max-width:100%;height:min(320px,40vh);margin:0 auto 18px;border-radius:10px}
 .paper{display:inline-block;color:var(--mint);font-weight:650;text-underline-offset:3px;margin:4px 0 10px}
-.developer{color:var(--blue);text-underline-offset:2px}
-.developer:hover,.developer:focus-visible{color:var(--mint);text-decoration-thickness:2px}
+.developer,.bio{color:var(--blue);text-underline-offset:2px}
+:is(.developer,.bio):is(:hover,:focus-visible){color:var(--mint);text-decoration-thickness:2px}
 .checkpoint-event{color:var(--blue);background:var(--tint,#edf3ff);text-align:center;font-weight:650}
 .operation.checkpoint-event{border-radius:4px;line-height:1.35}
 .Upcoming .checkpoint-event{background:#f1f4f7}
@@ -641,8 +645,8 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
   #storage .safety{display:none}
 }
 @media(max-width:1120px){
-  #mohan{margin-left:0;padding:0}
-  #mohan span{display:none}
+  #inventor{margin-left:0}
+  #inventor span{display:none}
   #portrait{width:33px;height:33px}
 }
 @media(max-width:760px){
@@ -685,7 +689,7 @@ header h1 small{display:block;font-size:11.5px;letter-spacing:0;font-weight:500;
 .snapshot-note{color:var(--muted);font-size:13px;margin-bottom:10px}
 @media(min-width:992px) and (max-width:1220px){
   header h1{padding-left:10px;margin-left:0}
-  #mohan{margin:0;padding:0}
+  #inventor{margin:0}
   header button{padding-inline:9px}
   .table-key{font-size:10px;padding:0 1px}
 }
@@ -771,9 +775,13 @@ header h1 small{display:block;font-size:11.5px;letter-spacing:0;font-weight:500;
   body[data-linking] #board{grid-template-areas:'ram disk' 'buffer wal' 'tables pages' 'pool schedule'}
 }
 @media(max-width:760px){
-  body[data-linking] #board{grid-template-areas:'ram' 'buffer' 'tables' 'pool' 'disk' 'wal' 'pages' 'schedule'}
+  body[data-linking] #board{grid-template-areas:'ram' 'buffer' 'pool' 'tables' 'disk' 'wal' 'pages' 'schedule'}
   body[data-phase="2"] #board:not(:has(#workload.merging)){grid-template-areas:'ram' 'tables' 'disk' 'wal' 'buffer' 'pool' 'pages' 'schedule'}
   #detail:has(button){line-height:2}
+}
+@media(max-width:760px) and (max-height:820px){
+  body[data-linking] #ram{--rh:clamp(25px,4.4vh,32px);--cap:30px;--head:22px;--gap:6px}
+  body[data-linking] #ram .no-entries{min-height:var(--rh);padding-block:5px}
 }
 @media(max-width:420px){
   .kind.commit,.kind.ROLLBACK{font-size:10px;letter-spacing:-.04em}

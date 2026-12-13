@@ -155,12 +155,12 @@ export function createMotion(board){
   function changes(f,prev){
     if(!prev||reduced.matches)return
     const p=f.page,was=prev.memory[p],op=f.op
-    if(was&&p&&['apply','buffer','advance-last','revert'].includes(op)){
+    if(was&&p&&['apply','edit-page','advance-last','revert'].includes(op)){
       const row=resolved('#frames [data-pg="'+p+'"]')
-      const when=beat(op==='revert'?1:2)
-      changeValue(row?.children[1],was.value,when)
+      const when=beat(op==='revert'?1:op==='edit-page'?0:2)
+      changeValue(row?.children[1],was.value,op==='edit-page'?beat(1):when)
       changeValue(row?.children[2],was.lsn,when)
-      changeValue(row?.children[3],was.lsn===prev.disk[p].lsn?'Clean':'Dirty',when,'old-state')
+      changeValue(row?.children[3],was.latch?'X-latch':was.lsn===prev.disk[p].lsn?'Clean':'Dirty',when,'old-state')
     }
     if(op==='flush')for(const key of f.written||[]){
       const row=resolved('#disk-pages [data-pg="'+key+'"]')
@@ -169,6 +169,8 @@ export function createMotion(board){
       changeValue(resolved('#frames [data-pg="'+key+'"] > span:last-child'),'Dirty',beat(2),'old-state')
     }
     if(op==='load')reveal(resolved('#frames [data-pg="'+p+'"]'),beat(2))
+    if(op==='edit-page'&&f.firstDirty)reveal(resolved('#live-dirty [data-pg="'+p+'"]'),beat(0))
+    if(op==='append-page')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(1))
     if(op==='copy-prev'){
       const row=resolved('#volatile-log [data-record="'+f.lsn+'"]')
       reveal(row,beat(0))
@@ -176,9 +178,11 @@ export function createMotion(board){
     }
     if(op==='advance-last'){
       const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
-      changeValue(row.querySelector('.last'),prev.tt[f.tx].last,beat(1),'old-last')
-      changeValue(row.querySelector('.undo-nxt'),prev.tt[f.tx].undoNxtLSN,beat(1),'old-nxt')
-      if(!prev.dpt[p])reveal(resolved('#live-dirty [data-pg="'+p+'"]'),beat(2))
+      if(!prev.tt[f.tx])reveal(row,beat(1))
+      else{
+        changeValue(row.querySelector('.last'),prev.tt[f.tx].last,beat(1),'old-last')
+        changeValue(row.querySelector('.undo-nxt'),prev.tt[f.tx].undoNxtLSN,beat(1),'old-nxt')
+      }
     }
     if(op==='buffer')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(f.buffer.at(-1).type==='END_CKPT'?2:1))
     if(f.phase===2&&['register','scan','dirty','checkpoint'].includes(op)){

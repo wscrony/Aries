@@ -94,11 +94,12 @@ function copies(f){
     if(!p)return '<div class="line page-line free"><span>—</span><span>—</span><span>—</span><span>Free</span></div>'
     const {value,lsn}=ram?f.memory[p]:f.disk[p]
     const cached=!!f.memory[p],dirty=ram&&lsn!==f.disk[p].lsn
-    const state=ram?dirty?'Dirty':'Clean':cached?'Frame '+(f.slots.indexOf(p)+1):'—'
+    const latched=ram&&f.memory[p].latch
+    const state=ram?latched?'X-latch':dirty?'Dirty':'Clean':cached?'Frame '+(f.slots.indexOf(p)+1):'—'
     const label=(ram?'Frame '+(i+1):'Disk')+', page '+p+', value '+value+', pageLSN '+lsn+', '+(state==='—'?'disk only':state)
     const selected=f.page===p||(!ram&&f.written?.includes(p))
     return row('page-'+p,'page-line'+(selected?' on':''),label,
-      '<span>'+badge(p,cached)+'</span><b>'+value+'</b><span>'+lsn+'</span><span class="'+(ram?dirty?'dirty':'clean':'residency')+'">'+state+'</span>',{page:p})
+      '<span>'+badge(p,cached)+'</span><b>'+value+'</b><span class="page-lsn">'+lsn+'</span><span class="'+(ram?latched?'latched':dirty?'dirty':'clean':'residency')+'">'+state+'</span>',{page:p})
   }
   $('frames').innerHTML=f.slots.map((p,i)=>page(p,i,true)).join('')
   $('disk-pages').innerHTML=pages.map((p,i)=>page(p,i,false)).join('')
@@ -166,9 +167,9 @@ function workload(f,at){
     const op=operationLabel(r)
     const state=operationState(f,i)
     const current=f.event===i||(r.lsn&&f.lsn===r.lsn)
-    const label='Step '+(i+1)+', '+(r.tx?'T'+r.tx+' ':'')+op+(r.lsn?', LSN '+r.lsn+' '+state:', no log record')
+    const label='Step '+(i+1)+', '+(r.tx?'T'+r.tx+' ':'')+op+(r.unlogged?', unlogged':r.lsn?', LSN '+r.lsn+' '+state:', no log record')
     const cells=operationCells(ids,r,'operation')
-    const record=r.lsn?'<span class="record-state" title="'+state+'">'+r.lsn+'</span>':'<span class="read-only">—</span>'
+    const record=r.lsn&&!r.unlogged?'<span class="record-state" title="'+state+'">'+(state==='Updating'?'…':r.lsn)+'</span>':'<span class="read-only">—</span>'
     return row('event-'+i,'event-line '+state+(current?' on':''),label,'<span>'+(i+1)+'</span>'+cells+record,r)
   }).join('')||none('No operations')
   list.scrollTop=at?old:0

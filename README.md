@@ -1,6 +1,6 @@
 # ARIES · 2D Recovery Simulator
 
-This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.
+This simulator brings to life the ARIES recovery algorithm pioneered by [C. Mohan](https://en.wikipedia.org/wiki/C._Mohan).
 
 **Developed by [Wook-Shin Han](https://wscrony.github.io/) & Codex**
 
@@ -35,18 +35,21 @@ A large [phase title](phase-analysis.png) introduces each stage before its first
 - **Redo** compares pageLSN with the candidate LSN. A replay shows the old value changing into the recovered value. A skip leaves the value alone.
 - **Undo** follows the transaction chain and records each reversal in a new CLR.
 
-## How T2 writes its next log record
+## Which write happens first?
 
-Choose **Watch LSN 40** under the explanation on the opening screen. On a phone, open **Explain** first. The [two-step animation](write-40.mp4) stops with the new record still in the log buffer. Select a numbered action or use the arrow keys to compare the two states.
+Choose **Watch LSN 40** in Basic recovery, or select **Write C = 340** in the schedule and step through it. On a phone, open **Explain** to see the shortcut. The [animation](write-40.mp4) follows the record-locking example in [Mohan et al., §5.1, p. 115](https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=22).
 
-| Normal execution | T2 lastLSN | Record 40 prevLSN | C in memory |
-| --- | --- | --- | --- |
-| [1 · Copy prevLSN](copy-prevlsn.png) | 20 | 20 | 300 |
-| [2 · Advance lastLSN](advance-lastlsn.png) | 40 | 20 | 340 |
+| One write in memory | C | C pageLSN | Log buffer | T2 lastLSN |
+| --- | --- | --- | --- | --- |
+| [1 · Edit C](edit-page.png) | 300 → 340 | 0 | Empty | 20 |
+| [2 · Copy prevLSN](copy-prevlsn.png) | 340 | 0 | UPDATE 40, prevLSN 20 | 20 |
+| [3 · Set LSNs](advance-lastlsn.png) | 340 | 40 | UPDATE 40, prevLSN 20 | 40 |
 
-The first transfer goes **from the transaction table to the log buffer**. The second sends the new LSN back to the same transaction table cell. These are two views of a single write. T2’s next undo target also advances to 40. The checkpoint’s frozen copy still lists 20. A crash during either step loses record 40 because it has yet to reach the WAL file.
+T2 pins C and takes an exclusive page latch. Pinning prevents replacement. Holding the latch through the log append keeps edits and log records in the same order for this page. After setting pageLSN and the transaction pointers, T2 releases the latch and unpins C. The simulator shows the protected interval in slow motion. Other transactions cannot observe the intermediate page state.
 
-The same animation applies to each UPDATE with a predecessor. Choose **Write C = 340** in the schedule to start with the copy step and advance manually. For comparison, the [restart animation](lsn-40.mp4) shows how Analysis later uses those same fields.
+**Why does recLSN already say 40?** The buffer manager records the next available LSN when fixing a clean page for a write ([§4.4, p. 114](https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=21)). In this example no other log append intervenes. Record 40 appears in the next step. The checkpoint’s earlier copy still lists T2 at 20.
+
+**Write-ahead logging governs disk writes.** The [WAL rule](https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=4) requires the log through 40 to be durable before the updated C can reach disk. At all three steps flushedLSN is 30 and the disk copy of C is 300. Crash in step 1 and the unlogged edit disappears. Crash in step 2 or 3 and the buffered log record disappears too. Once 40 reaches disk, [Analysis can follow its prevLSN](lsn-40.mp4) and Redo can reconstruct the change.
 
 ## Why the default checkpoint needs a merge
 
@@ -113,7 +116,7 @@ In **Basic recovery**, choose **Undo** and advance one step. Undo reverses C at 
 
 ![T2 after the first CLR showing lastLSN 200 and UndoNxtLSN 20](undo-pointer.png)
 
-**C. Mohan** is the [main inventor of ARIES](https://www.sigmod.org/publications/dblp/db/conf/vldb/award1999.html). Select his portrait in the header for a larger view and a link to the [1992 ARIES paper at IBM Research](https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging). The build embeds the supplied portrait from `sim/assets/c-mohan.png` so the photo works offline.
+**[C. Mohan](https://en.wikipedia.org/wiki/C._Mohan)** is the [main inventor of ARIES](https://www.sigmod.org/publications/dblp/db/conf/vldb/award1999.html). Select his portrait in the header for a larger view and a link to the [1992 ARIES paper at IBM Research](https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging). The build embeds the supplied portrait from `sim/assets/c-mohan.png` so the photo works offline.
 
 ## Compare memory and disk
 
@@ -148,7 +151,7 @@ The **Result** phase first shows the recovered database. A separate final step i
 
 Read **Transaction schedule** from top to bottom. Each transaction has its own column. Select a row to pause at that operation and compare memory with disk. The LSN column has a green dot for a durable record, an amber dot for a buffered record and a crossed-out number for a lost record.
 
-Select the **Transaction schedule** heading or press **S** for the [full schedule](transaction-schedule.png). Each row shows one operation in time order with its transaction, log position and current status. Reads create no log record. After a crash, **Lost** marks records that were still buffered. The simulator retains this replay for learning. ARIES recovers using the surviving WAL, master record and data pages. The checkpoint boundaries span all transaction columns. The schedule omits cleanup records and recovery steps.
+Select the **Transaction schedule** heading or press **S** for the [full schedule](transaction-schedule.png). Each row shows one operation in time order with its transaction, log position and current status. Reads create no log record. An ellipsis marks an edit in progress. After a crash, **Unlogged** marks an edit interrupted before append and **Lost** marks a buffered record that disappeared. The simulator retains this replay for learning. ARIES recovers using the surviving WAL, master record and data pages. The checkpoint boundaries span all transaction columns. The schedule omits cleanup records and recovery steps.
 
 ## Try replacing a cached page
 
@@ -174,7 +177,7 @@ Try [Checkpoint](index.html#checkpoint) for a second example with three transact
 | --- | --- |
 | Space, Play or Pause | Start, pause or resume playback |
 | Replay step or R | Repeat the current explanation without advancing |
-| Watch LSN 40 | Copy T2’s old lastLSN into prevLSN and advance the transaction table |
+| Watch LSN 40 | Edit C, copy lastLSN into prevLSN, then set pageLSN and lastLSN |
 | Analysis → Next step × 3 | Follow the two transaction pointers and the dirty page entry at LSN 40 |
 | See merge → | Jump to the checkpoint comparison during Analysis |
 | END_CKPT | Inspect the transaction table and dirty page table saved in this log record |
@@ -201,7 +204,7 @@ In **Interrupted rollback**, follow T2's CLR at LSN 70. Redo can repeat that rev
 
 ## Model and source
 
-Each of the six preallocated pages holds one integer. The examples use exclusive writes. During normal execution, the log buffer holds up to three records. A flush saves a batch in order. A dirty page eviction forces the log through that page's pageLSN before the write. A crash discards any records still buffered. Recovery records start at LSN 200 to keep them distinct from discarded entries in the replay. During recovery the simulator flushes each new record within the same step. Basic recovery captures both tables just after BEGIN_CKPT. The other checkpoint examples capture them just before END_CKPT. The analysis routine models a returned file by its page list. The simulator demonstrates the prepared state without simulating a distributed commit coordinator. The model leaves out page allocation, physical byte offsets, lock management, background writes during recovery and the post-restart checkpoint. Flushing all repaired pages is optional after ARIES recovery.
+Each of the six preallocated pages holds one integer. The examples use exclusive writes. The X-latch display models the protected interval for a single update. The simulator does not run concurrent latch requests. During normal execution, the log buffer holds up to three records. A flush saves a batch in order. A dirty page eviction forces the log through that page's pageLSN before the write. A crash discards any records still buffered. Recovery records start at LSN 200 to keep them distinct from discarded entries in the replay. During recovery the simulator flushes each new record within the same step. Basic recovery captures both tables just after BEGIN_CKPT. The other checkpoint examples capture them just before END_CKPT. The analysis routine models a returned file by its page list. The simulator demonstrates the prepared state without simulating a distributed commit coordinator. The model leaves out page allocation, physical byte offsets, lock management, background writes during recovery and the post-restart checkpoint. Flushing all repaired pages is optional after ARIES recovery.
 
 For further reading, see [UC Berkeley CS 186, Recovery](https://cs186berkeley.net/notes/note14/).
 
@@ -216,5 +219,5 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.
 - `test/board.test.js` checks log placement, checkpoint and restart visibility, and the records discarded at each crash.
 - `sim/index.html`, `sim/ui.js` and `sim/ui.css` provide the interface and explanations.
-- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 3,982 normal execution steps and 5,312 restart steps across those configurations.
+- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 5,312 restart steps across those configurations.
 - `test/scenarios.test.js` compares the five default examples against hand-computed TT and DPT entries, Redo decisions, Undo order and final values.

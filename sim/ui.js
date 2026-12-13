@@ -177,7 +177,7 @@ function render(){
   const introduce=previousPhase!==undefined&&(Number(previousPhase)!==f.phase||f.op==='initial')
   document.body.style.setProperty('--accent',colors[f.phase])
   document.body.dataset.phase=f.phase
-  document.body.toggleAttribute('data-linking',f.op==='copy-prev'||f.op==='advance-last')
+  document.body.toggleAttribute('data-linking',f.phase===0&&!!f.action)
   const name=scenarios[scenario].name
   $('scenario').title=name
   $('scenario').innerHTML=icon('layers',17)+'<span>'+name+'</span><span class="short">'+['Basic','Checkpoint','Rollback','Buffer','Twice'][scenario]+'</span>'+icon('menu',15)
@@ -208,10 +208,10 @@ function render(){
   $('recrash').innerHTML=prior?icon('back')+'Original run':icon('flash',16)+(f.phase===0?'Crash now':'Crash again')
   updatePlay()
   leadIn=motion.show(f,trace[at-1],at,introduce?phaseIntro(f):'')
-  if(f.op==='copy-prev'&&matchMedia('(max-width:991px)').matches){
+  if(f.phase===0&&f.action&&matchMedia('(max-width:991px)').matches){
     const top=$('buffer-device').getBoundingClientRect().top
-    const bottom=$('live-tx').getBoundingClientRect().bottom
-    const limit=Math.min(innerHeight,document.querySelector('footer').getBoundingClientRect().top)
+    const bottom=Math.max($('frames').getBoundingClientRect().bottom,$('live-tx').getBoundingClientRect().bottom)
+    const limit=Math.min(innerHeight,$('playback').getBoundingClientRect().top,$('explain').getBoundingClientRect().top||innerHeight)
     if(top<0||bottom>limit)$('buffer-device').scrollIntoView({block:'start'})
   }
 }
@@ -298,9 +298,9 @@ function watchWrites(mode){
   }
   trace=[...writeFrames(config),...simulate(config)]
   const start=checkpoint?trace.findIndex(f=>f.op==='buffer'&&f.buffer.at(-1)?.type==='BEGIN_CKPT'):
-    mode==='link'?trace.findIndex(f=>f.op==='copy-prev'&&f.lsn===40):0
+    mode==='link'?trace.findIndex(f=>f.op==='edit-page'&&f.lsn===40):0
   go(start)
-  if(mode==='link')playUntil=at+1
+  if(mode==='link')playUntil=trace.findIndex(f=>f.op==='advance-last'&&f.lsn===40)
   if(checkpoint)playUntil=trace.findIndex(f=>f.op==='publish')
   if(mode==='writes')playUntil=trace.findIndex(f=>f.op==='before')
   playing=true
@@ -345,7 +345,7 @@ function open(title,content,actions='',eyebrow='ARIES'){
 }
 $('mohan').onclick=()=>{
   open('C. Mohan','<img class="author-photo" alt="Portrait of C. Mohan">'+
-    '<p><b>C. Mohan is the main inventor of ARIES.</b> He presented the method in the 1992 paper with Don Haderle, Bruce Lindsay, Hamid Pirahesh and Peter Schwarz.</p>'+
+    '<p><b>'+$('inventor').querySelector('.bio').outerHTML+' is the main inventor of ARIES.</b> He presented the method in the 1992 paper with Don Haderle, Bruce Lindsay, Hamid Pirahesh and Peter Schwarz.</p>'+
     '<p>This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.</p><p>'+$('credit').innerHTML+'</p>'+
     '<a class="paper" target="_blank" rel="noopener noreferrer" href="https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging">View the paper at IBM Research ↗</a>',
     button('close','Close'),'Main inventor of ARIES')
@@ -354,7 +354,11 @@ $('mohan').onclick=()=>{
 function guide(){
   open('How recovery works',`<p>ARIES is a way to recover a database after a crash. A <b>transaction</b> is a group of changes that must succeed or fail together. A commit becomes final when its <b>END</b> record is durable. ARIES keeps committed changes and removes unfinished ones.</p>
   <h3>Watch a checkpoint</h3><p>Basic recovery opens just before the crash. Press <b>Play</b> to rewind and watch the entire run. T1 and T2 write A and B before BEGIN at 30. ARIES takes copies while T2 is still at 20. T2 writes C at 40. END_CKPT at 50 saves the earlier copies, which omit C. Only then does the master record point to 30. Choose <b>Master record → Watch checkpoint</b> to pause at that change.</p>
-  <h3>Watch LSN 40</h3><p>In Basic recovery, choose <b>Watch LSN 40</b> to see how T2 links two updates. The first step copies lastLSN 20 into record 40’s prevLSN in the log buffer. The next step sends 40 back to T2’s lastLSN. Page C changes to 340 while record 40 still points to 20. Select either numbered action to replay it.</p>
+  <h3>Which write comes first?</h3>
+  <p>Choose <b>Watch LSN 40</b> in Basic recovery. T2 pins C in the buffer pool and takes an exclusive latch. It changes 300 to 340, then appends UPDATE 40 to the log buffer with prevLSN 20. T2 sets pageLSN and lastLSN to 40 before releasing the latch and unpinning C.</p>
+  <p>The latch keeps edits and log records in the same order for this page. Pinning prevents replacement. The dirty page table can already show 40 during the edit because it records the next available LSN when a clean page is fixed for an update.</p>
+  <p><b>Write-ahead logging governs persistence.</b> C can reach disk only after the WAL file contains the log through 40. Try crashing before and after the log flush. A buffered record disappears with the page. A durable record lets Redo reconstruct the change.</p>
+  <a class="paper" href="https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=22" target="_blank" rel="noopener noreferrer">Mohan et al. · §5.1 Updates, page 115 ↗</a>
   <h3>Follow the numbers</h3><p>Follow the numbered highlights in order. The matching captions below the tables show what to read, compare or change. Moving labels trace copied values and log references. Press <b>R</b> or <b>Replay step</b> to watch the current step again without advancing. Select 0.5× for a slower walkthrough.</p>
   <h3>Try both outcomes</h3><p>In Basic recovery, compare <b>Crash now</b> with <b>Flush log</b> followed by a crash. The schedule calls the action Commit. The log marks it with END. Until END reaches the WAL, the commit can be lost. Restart with the circular arrow to repeat the experiment.</p>
   <h3>Read the transaction schedule</h3><p>Read the rows from top to bottom, one operation at a time. Each transaction has its own column. Checkpoint rows span all columns. Select a row to revisit that operation, or press S to see the full schedule. Amber marks a buffered record. A crossed-out LSN was lost in the crash. Reads create no WAL entries. ARIES does not consult the schedule during recovery.</p>
@@ -362,7 +366,7 @@ function guide(){
   <h3>Compare the two logs</h3><p><b>Memory</b> holds the log buffer, buffer pool, transaction table, dirty page table and ToUndo. <b>Disk</b> keeps the WAL file, data pages and master record. The END_CKPT row in the WAL holds snapshots of the transaction table (TT) and dirty page table (DPT). Its badges count the entries in each snapshot. Select the row to see them. Hover over a row to trace related entries, or select it for details.</p>
   <h3>Six pages, three frames</h3><p>Disk always holds pages A through F. The Cache column identifies the frame that holds a copy in memory. A dash means the page is only on disk. Dirty means the copy in memory is newer than the one on disk.</p>
   <p>Before the crash, select any page and press <b>Read page</b> to try the buffer pool. Reading a cached page is a hit. If all frames are busy, the least recently used (LRU) copy leaves first. A dirty victim must be written back after its log is durable. LRU is the replacement policy chosen for this example.</p>
-  <h3>Read a page</h3><p>The letter identifies the page. The large number is its value. <b>pageLSN</b> is the last log sequence number reflected in that version. Zero means the original version.</p>
+  <h3>Read a page</h3><p>The letter identifies the page. The large number is its value. <b>pageLSN</b> is the last log sequence number reflected in that version. While X-latched, the page retains its previous pageLSN until logging finishes. Zero means no earlier logged change.</p>
   <h3>Why values disagree</h3><p>Memory disappears in a crash. Disk and the write-ahead log survive. A commit makes the transaction’s log durable, while its pages can be saved later. An unfinished transaction’s page can reach disk early.</p>
   <h3>1 · Analysis</h3><p>Read the master record. Follow it to BEGIN_CHECKPOINT, then scan forward and merge the saved tables at END_CHECKPOINT. If the pointer is empty, start at the first record. Find unfinished transactions and pages that might be missing changes on disk. For each such page, <b>recLSN</b> is the earliest change it might need.</p>
   <h3>Step through LSN 40</h3><p>In Basic recovery, select <b>Analysis</b> and step forward three times. When T2 logged its change to C, it stored its previous lastLSN (20) in record 40. The intervening checkpoint record at 30 belongs to the system.</p>
@@ -378,16 +382,21 @@ function guide(){
   <h3>Controls</h3><p>Space plays or pauses. Left and Right move one step. Home and End jump to the first and last steps. Scroll the WAL file or press [ and ] to browse the log. Inspect data opens the full list.</p>
   <h3>Model assumptions</h3><p>Each page holds one value. The log buffer holds up to three records. The log writer flushes a prefix for page writes, commits and scheduled log writes. During recovery, new records are flushed in the same step. Restart records use LSNs from 200 to keep them distinct from lost entries. Basic recovery copies the tables just after BEGIN_CKPT. Other scenarios copy them immediately before END_CKPT. This example omits page allocation, byte offsets, lock management and background writes during recovery.</p>`,button('close','Got it','primary'),'Field guide')
 }
+function pendingBound(f,p){
+  return !!f.memory[p]?.latch&&f.memory[p].latch.lsn===f.dpt[p]&&!f.buffer.some(r=>r.lsn===f.dpt[p])
+}
 function pageBound(f,p){
   const n=f.dpt[p]
   if(!n)return 'This page is not currently in the dirty page table.'
+  if(pendingBound(f,p))return 'The buffer manager recorded the next available LSN, '+n+', when it pinned this clean page for a write. The log record will appear in the next step.'
   if(n===f.disk[p].lsn+1)return 'The disk page covers changes through LSN '+(n-1)+'. Redo set recLSN to '+n+' (pageLSN + 1). This is a lower bound. There is no log record at '+n+' in this example.'
   return 'recLSN is '+n+'. Redo considers records for '+p+' at or above this bound and checks pageLSN before replaying them.'
 }
 function inspect(p){
   const f=now(),m=f.memory[p],d=f.disk[p],slot=f.slots.indexOf(p)
   const canRead=f.phase===0&&!f.setup&&!prior
-  const desc=!m?'Page '+p+' is on disk only. No frame currently holds a copy.':m.lsn===d.lsn?
+  const desc=!m?'Page '+p+' is on disk only. No frame currently holds a copy.':m.latch?
+    'T'+m.latch.tx+' holds the X-latch. The value has changed, but pageLSN stays at '+m.lsn+' until the logger returns. The page is pinned and cannot be flushed.':m.lsn===d.lsn?
     'Frame '+(slot+1)+' holds a clean copy of disk page '+p+'.':
     'Frame '+(slot+1)+' holds a dirty copy. The disk page still exists with its older value.'
   const victim=f.lru.length===capacity?f.lru[0]:null
@@ -444,7 +453,7 @@ function showSchedule(){
   const rows=ops.map((r,i)=>{
     const state=operationState(f,i)
     const on=f.event===i||(r.lsn&&r.lsn===f.lsn)
-    const label=r.lsn?'LSN '+r.lsn:'Read only'
+    const label=r.unlogged||state==='Updating'?'No LSN':r.lsn?'LSN '+r.lsn:'Read only'
     const title=operationLabel(r)
     const cells=operationCells(ids,r,'op-cell')
     return '<button class="op-row'+(on?' current':'')+'" style="'+columns+'" data-do="event-'+i+'" aria-label="Revisit step '+(i+1)+' '+(r.tx?'T'+r.tx+' ':'')+title+'"><i>'+(i+1)+'</i>'+cells+'<span class="op-status '+state+'">'+label+'<small>'+(r.lsn?state:'No log')+'</small></span></button>'
@@ -461,7 +470,7 @@ function showBuffered(lsn){
     r.type==='END_CKPT'?'These table copies are still in memory. A crash now would discard the checkpoint.':
     r.type==='BEGIN_CKPT'?'The checkpoint has started. The master record will change only after the END record reaches disk.':
     r.type==='CLR'?'This reversal of LSN '+r.undo+' is still in memory. If the CLR reaches disk, restart can replay it and resume rollback at UndoNxtLSN '+r.undoNxtLSN+'.':
-    f.op==='copy-prev'&&f.lsn===lsn?'The log buffer holds the new UPDATE. The next step advances lastLSN and updates page '+r.page+'.':
+    r.page&&f.memory[r.page]?.latch?.lsn===lsn?'Page '+r.page+' already holds '+r.after+' under its X-latch. The next step sets pageLSN and lastLSN to '+lsn+' and releases the latch.':
     r.page?'Page '+r.page+' changed from '+r.before+' to '+r.after+' in memory. Its disk copy cannot advance to this version until LSN '+r.lsn+' is durable.':'This record is still volatile.'
   const index=f.schedule.findIndex(e=>e.lsn===r.lsn)
   open('LSN '+r.lsn+' · '+recordName(r),'<p>'+pending+'</p><div class="pairs"><span>'+(r.tx?'T'+r.tx:'System')+'</span><span>flushedLSN <b>'+(f.log.at(-1)?.lsn||0)+'</b></span></div>'+
@@ -632,7 +641,7 @@ function selectDevice(id){
       initializing?'This is a temporary pointer. Analysis reads prevLSN from record '+n+' itself and initializes UndoNxtLSN to '+t.undoNxtLSN+' before processing the record type.':
       tx?'The latest record for '+label+(saved?' at capture was ':' is ')+n+'. '+(t.undoNxtLSN?'If rollback is required, visit LSN '+t.undoNxtLSN+' next.':'Zero means that rollback has no more work.'):
       saved?'The checkpoint recorded '+n+' as the lower bound for changes to '+k+'.':pageBound(f,k)
-    const links=raised?row(n-1,'Open disk pageLSN · LSN '+(n-1)):row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)+
+    const links=!tx&&!saved&&pendingBound(f,k)?'':raised?row(n-1,'Open disk pageLSN · LSN '+(n-1)):row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)+
       (tx&&t.undoNxtLSN?row(t.undoNxtLSN,'Open UndoNxtLSN · LSN '+t.undoNxtLSN):'')
     const live=f[kind][k],other=cp?.[kind][k]
     const compare=saved?live:other
@@ -653,7 +662,7 @@ function selectDevice(id){
     detail(store,'<p>'+explanation+'</p>'+order+(inMemory?f.slots:pages).map((p,i)=>{
       if(!p)return '<p class="empty-frame">Frame '+(i+1)+' · Free</p>'
       const v=f[id][p]
-      const state=inMemory?(v.lsn!==f.disk[p].lsn?'Dirty':'Clean'):(f.memory[p]?'Frame '+(f.slots.indexOf(p)+1):'Disk only')
+      const state=inMemory?(v.latch?'X-latched':v.lsn!==f.disk[p].lsn?'Dirty':'Clean'):(f.memory[p]?'Frame '+(f.slots.indexOf(p)+1):'Disk only')
       return button('page-'+p,(inMemory?'Frame '+(i+1)+' · ':'')+p+' = '+v.value+' · LSN '+v.lsn+' · '+state+icon('right',16),'link')
     }).join(''))
     return
@@ -682,7 +691,7 @@ function selectDevice(id){
   if(id==='buffer'){
     const last=f.log.at(-1)?.lsn||0
     const buffered=f.buffer.map(r=>row(r.lsn,'LSN '+r.lsn+' · '+(r.tx?'T'+r.tx+' ':'')+recordName(r)+(r.page?' '+r.page+' '+r.before+' → '+r.after:''))).join('')
-    detail('Log buffer','<p>Records wait here in LSN order. A page can reach disk only when its pageLSN is at most the flushedLSN.</p>'+
+    detail('Log buffer','<p>Records wait here in LSN order. An edit must finish and release its latch before the page can flush. WAL also requires flushedLSN ≥ pageLSN.</p>'+
       '<h3>'+(buffered?'Waiting to flush · '+f.buffer.length+' / '+logCapacity:f.phase===1?'Lost in crash':'No pending records')+'</h3>'+buffered+
       '<p>'+(f.phase===1?'The in-memory flushedLSN is gone. On restart, read the end of the durable log.':'flushedLSN is '+last+'. '+(last?'This is the last record that reached disk.':'The WAL file is still empty.'))+'</p>'+
       (last?row(last,'Latest durable record · LSN '+last):'')+
