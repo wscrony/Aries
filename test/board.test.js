@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {setup,simulate,writeFrames,crashAgain,flushBuffer} from '../sim/engine.js'
-import {logDetails,transactionIds,operationCells} from '../sim/board.js'
+import {logDetails,transactionIds,operationCells,mergeTable} from '../sim/board.js'
 
 function entries(frame){
   const html=logDetails(frame)
@@ -45,7 +45,7 @@ test('Checkpoint rows span transaction columns without adding a fictitious trans
 })
 
 test('END_CKPT carries both table counts from the log buffer into the WAL and through a crash',()=>{
-  for(const [index,n,txs,pages] of [[0,50,2,3],[1,80,1,2]]){
+  for(const [index,n,txs,pages] of [[0,50,2,2],[1,80,1,2]]){
     const config=setup(index)
     const staged=writeFrames(config).find(f=>f.buffer.at(-1)?.lsn===n)
     const frames=[staged,...simulate(config)]
@@ -58,4 +58,15 @@ test('END_CKPT carries both table counts from the log buffer into the WAL and th
       assert.ok(row.includes('DPT · '+pages))
     }
   }
+})
+
+test('The merge view identifies the winning source and the lost update in each example',()=>{
+  const basic=mergeTable(simulate(setup()).find(f=>f.merge))
+  assert.match(basic,/from-saved" data-device="merge-tt-1"/)
+  assert.match(basic,/from-scan" data-device="merge-tt-2"[^>]*scan 40, saved 20, use 40 from scan/)
+  assert.ok(basic.includes('<span class="unused">20</span><b>40</b>'))
+  assert.match(basic,/from-scan" data-device="merge-dpt-C"/)
+  for(const page of ['A','B'])assert.ok(basic.includes('from-saved" data-device="merge-dpt-'+page+'"'))
+  const twice=mergeTable(simulate(setup(4)).find(f=>f.merge))
+  assert.match(twice,/merge-dpt-A"[^>]*scan 20, saved 30, use 30 from saved/)
 })

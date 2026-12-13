@@ -49,8 +49,8 @@
       </section>
       <div class="recovery-tables">
         <section class="device" id="live-tt">
-          <div class="caption"><h3><button data-device="tt">Transaction table</button></h3></div>
-          <div class="col-head tt-line"><span>Tx</span><span>Status</span><span>lastLSN</span></div>
+          <div class="caption"><h3><button data-device="tt">Transaction table</button></h3><button id="see-merge" hidden>See merge →</button></div>
+          <div class="col-head tt-line"><span>Tx</span><span>State</span><span>lastLSN</span><span>UndoNxtLSN</span></div>
           <div class="entries" id="live-tx"></div>
         </section>
         <section class="device" id="live-dpt">
@@ -85,7 +85,8 @@
     </section>
     <section class="bank" id="workload" aria-label="Workload replay">
       <div class="band"><h2><button id="schedule" title="Open full transaction schedule (S)"></button></h2></div>
-      <div class="device">
+      <div id="merge-view" hidden></div>
+      <div class="device" id="schedule-grid">
         <div class="col-head" id="event-head"></div>
         <div class="entries" id="events" tabindex="0" role="region" aria-label="Replay a transaction operation"></div>
       </div>
@@ -130,7 +131,7 @@
    </section>
    <section id="tt-panel">
      <div class="panel-title"><h2></h2></div>
-     <div class="data"><table><thead><tr><th>TX</th><th>Status</th><th>lastLSN</th></tr></thead><tbody id="tx"></tbody></table></div>
+     <div class="data"><table><thead><tr><th>TX</th><th>State</th><th>lastLSN</th><th>UndoNxtLSN</th></tr></thead><tbody id="tx"></tbody></table></div>
      <div id="queue"></div>
    </section>
    <section id="dpt-panel">

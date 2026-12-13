@@ -16,7 +16,7 @@ const lsn=n=>'LSN '+n
 const names=ids=>ids.map(id=>'T'+id).join(', ')
 const list=a=>a.join(', ')||'Empty'
 const count=(n,unit)=>n+' '+unit+(n===1?'':'s')
-const commit=r=>r.type==='COMMIT'
+const commit=r=>r.commit
 const logged=r=>r.tx?'T'+r.tx+' '+r.type:r.type
 const readMaster=f=>cue('Read master',f.master?lsn(f.master):'No pointer',master)
 
@@ -29,8 +29,8 @@ export function describe(f,previous){
   const event=f.event!==undefined?'#events [data-device="event-'+f.event+'"]':p?disk(p):tt
   const fromLog=()=>cue('Read '+lsn(n),logged(r),wal(n))
   const queue=Object.values(f.work).sort((a,b)=>b-a)
-  const active=Object.keys(live)
-  const classify=()=>cue('Unfinished',names(active)||'None',active.length===1?tx(active[0]):'#live-tx')
+  const active=Object.keys(live).filter(id=>live[id].state==='U')
+  const classify=()=>cue('Needs undo',names(active)||'None',active.length===1?tx(active[0]):'#live-tx')
   const onDisk=()=>cue('Saved WAL',last?'Through '+last:'Empty',last?wal(last):file)
 
   if(f.flushed?.length){
@@ -73,26 +73,31 @@ export function describe(f,previous){
       return [readMaster(f),
         cue(f.master?'BEGIN_CKPT':'First record',n?lsn(n):'No records',n?wal(n):file,n?lsn(n):''),
         cue('Analysis',n?'Scan forward':'No changes',tt)]
+    case 'capture':return [cue('Copy TT',names(Object.keys(f.captured.tt)),tt),
+      cue('Copy DPT',list(Object.keys(f.captured.dpt)),dpt),
+      cue('Checkpoint open',lsn(n),wal(n))]
     case 'publish':
       return [cue('END on disk',lsn(cp.lsn),wal(cp.lsn)),cue('Find BEGIN',lsn(n),wal(n),lsn(n)),
         cue('Set master',lsn(n),master,lsn(n),1)]
-    case 'checkpoint':
-      return [cue('Read snapshot',lsn(cp.lsn),wal(cp.lsn)),
-        cue('Merge table',names(Object.keys(cp.tt)),tt,'Transactions'),
-        cue('Keep earliest',lsn(Math.min(...Object.values(pages))),dpt,'Dirty pages')]
+    case 'checkpoint': {
+      const {scan,saved}=f.merge
+      const added=Object.keys(saved.tt).filter(id=>!scan.tt[id])
+      return [cue('Read END_CKPT',lsn(n),wal(n)),
+        cue('TT · keep scan',added.length?'Add '+names(added):'Keep rows',tt,added.length?names(added):''),
+        cue('DPT · use saved',list(Object.keys(saved.dpt)),dpt,list(Object.keys(saved.dpt)))]
+    }
     case 'scan': {
-      if(!id)return [fromLog(),cue('Keep scanning','Find END',file)]
-      if(!p)return [fromLog(),cue('T'+id,r.type==='COMMIT'?'Committed':r.type==='END'?'Closed':'Aborting',
+      if(!id)return [fromLog(),cue('Keep scanning','Next record',file)]
+      if(!p)return [fromLog(),cue('T'+id,r.commit?'Committed':r.type==='END'?'Closed':r.type==='PREPARE'?'Prepared':'Rollback',
         live[id]?tx(id):tt,lsn(n))]
+      if(r.type==='CLR')return [fromLog(),cue('UndoNxtLSN',r.undoNxtLSN,tx(id)+' .undo-nxt',String(r.undoNxtLSN)),
+        cue('Page '+p,'recLSN '+pages[p],dirty(p))]
       return [fromLog(),cue('Track T'+id,'lastLSN '+live[id].last,tx(id),lsn(n)),
         cue('Page '+p,'recLSN '+pages[p],dirty(p),pages[p]===n?lsn(n):'')]
     }
-    case 'classify': {
-      const closed=log.filter(x=>f.generated.includes(x.lsn)&&x.type==='END').map(x=>x.tx)
-      return [cue('Close winners',names(closed)||'None',tt),classify(),
-        cue('Append to WAL',count(f.generated.length,'record'),f.generated.length?wal(last):file,
-          [...new Set(log.filter(x=>f.generated.includes(x.lsn)).map(x=>x.type))].join(' / '),1)]
-    }
+    case 'classify':
+      return [cue('Missing END',names(f.closed)||'None',f.closed.length?wal(last):file),classify(),
+        cue('RedoLSN',f.redoLSN??'Skip',dpt)]
     case 'begin-redo':
       if(!n)return [cue('Dirty pages','None',dpt),cue('Redo','Skip scan',file)]
       return [cue('Check recLSN',list(Object.values(pages)),dpt),
@@ -111,13 +116,17 @@ export function describe(f,previous){
       const staged=cue('Log buffer',lsn(n),buffered(n),lsn(n))
       if(p)return [cue(r.type==='CLR'?'Rollback':'T'+id+' writes','Page '+p,r.type==='CLR'?tx(id):event),staged,
         cue('In memory',r.before+' → '+r.after,memory(p),p+' = '+r.after,1)]
+      if(r.type==='END_CKPT'&&r.early)return [
+        cue('Live T2','lastLSN '+live[2].last,tx(2)),
+        cue('Live page C','recLSN '+pages.C,dirty('C')),
+        cue('Saved T2','lastLSN '+r.tt[2].last,buffered(n))]
       if(r.type==='END_CKPT')return [
         cue('Copy TT',count(Object.keys(r.tt).length,'row'),tt),
         cue('Copy DPT',count(Object.keys(r.dpt).length,'row'),dpt),
         {...cue('END_CKPT',lsn(n),buffered(n)),copies:['TT','DPT']}
       ]
       if(!id)return [cue('Checkpoint',r.type,event),staged]
-      return [cue(r.type==='END'?'Finish T'+id:'T'+id+' requests',r.type,event),staged,cue('Still volatile',r.type==='COMMIT'?'Pending':'Await flush',tx(id))]
+      return [cue('T'+id+' requests',r.commit?'Commit':r.type,event),staged,cue('Still volatile',r.commit?'Pending':'Await flush',live[id]?tx(id):tt)]
     }
     case 'flush': {
       if(!writes.length)return [cue('Data pages','Up to date',stored),cue('Writes','0',pool)]
@@ -138,11 +147,11 @@ export function describe(f,previous){
     }
     case 'begin-undo':
       if(!queue.length)return [classify(),cue('Undo','No work',work)]
-      return [classify(),cue('Build ToUndo',list(queue),work,'lastLSN'),
+      return [classify(),cue('Build ToUndo',list(queue),work,'UndoNxtLSN'),
         cue('Pick largest',lsn(queue[0]),'#ram-meta [data-device="pending-'+queue[0]+'"]')]
     case 'follow': {
-      const next=r.type==='CLR'?r.next:r.prev
-      return [fromLog(),cue(r.type==='CLR'?'undoNextLSN':'prevLSN',next?lsn(next):'End of chain',wal(n)+(r.type==='CLR'?' .kind':' > span:last-child')),
+      const next=r.type==='CLR'?r.undoNxtLSN:r.prev
+      return [fromLog(),cue(r.type==='CLR'?'UndoNxtLSN':'prevLSN',next?lsn(next):'End of chain',wal(n)+(r.type==='CLR'?' .kind':' > span:last-child')),
         cue('ToUndo',list(queue),work,next?lsn(next):'')]
     }
     case 'revert': {

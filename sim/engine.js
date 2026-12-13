@@ -1,3 +1,5 @@
+import {track,analyzeRecord,finishAnalysis} from './analysis.js'
+
 // An LSN identifies a record in the durable log. A page has one integer value.
 // These examples use exclusive writes and fixed pages, with no allocation records.
 export const pages = ['A','B','C','D','E','F']
@@ -7,7 +9,8 @@ export const base = {A:100,B:200,C:300,D:400,E:500,F:600}
 export const phases = ['Before crash','Crash','Analysis','Redo','Undo','Result']
 export const scenarios = [
   {
-    name:'Basic recovery', detail:'Follow T1 and T2 through a checkpoint. One commit reaches disk before the crash.',
+    name:'Basic recovery', detail:'Merge a fuzzy checkpoint with a newer T2 update. Recover a page missing from the snapshot.',
+    captureAtBegin:true,
     disk:{A:0,B:20,C:0},pending:2,
     rows:[[1,'A',150],[2,'B',260],[0,'BEGIN_CKPT'],[2,'C',340],
       [0,'END_CKPT'],[1,'COMMIT'],[2,'C',370],[2,'COMMIT']]
@@ -15,19 +18,24 @@ export const scenarios = [
   {
     name:'Checkpoint',detail:'See why Redo can start before the last checkpoint.',
     disk:{A:0,B:90,C:30},beforeCheckpoint:{C:30},
-    rows:[[1,'C',315],[1,'A',140],[1,'C',325],[1,'COMMIT'],[1,'END'],
+    rows:[[1,'C',315],[1,'A',140],[1,'C',325],[1,'PREPARE'],[1,'COMMIT'],
       [0,'BEGIN_CKPT'],[2,'C',360],[0,'END_CKPT'],[3,'B',215],[2,'COMMIT'],[3,'A',195]]
   },
   {
     name:'Interrupted rollback',detail:'Resume two rollbacks without undoing a change twice.',
     disk:{A:40,B:0,C:50},
     rows:[[1,'A',125],[2,'B',275],[1,'COMMIT'],[3,'A',145],
-      [2,'C',400],[2,'ABORT'],[2,'CLR',50]]
+      [2,'C',400],[2,'ROLLBACK'],[2,'CLR',50]]
   },
   {
     name:'Buffer replacement',detail:'Read four pages with only three frames. See which copy makes room.',
     disk:{D:0,E:0,F:0},warmup:['B'],
     rows:[[1,'D',450],[2,'E',575],[1,'COMMIT'],[2,'F',640]]
+  },
+  {
+    name:'Dirty twice',detail:'A flush separates two writes to A. See why the checkpoint can move recLSN forward.',
+    disk:{A:20},beforeCheckpoint:{A:20},
+    rows:[[0,'BEGIN_CKPT'],[1,'A',120],[1,'A',140],[0,'END_CKPT'],[1,'COMMIT']]
   }
 ]
 
@@ -37,15 +45,18 @@ export const pageVersion=(log,p,lsn)=>({value:lsn?log.find(r=>r.lsn===lsn&&r.pag
 export const latest=(log,p)=>[...log].reverse().find(r=>r.page===p)?.lsn||0
 export function records(index=0){
   const current={...base},tail={},log=[],tt={},dpt={}
+  let captured
   for(const [tx,op,value] of scenarios[index].rows){
-    const type=pages.includes(op)?'UPDATE':op
+    const type=pages.includes(op)?'UPDATE':op==='COMMIT'?'END':op
     const r={lsn:(log.length+1)*10,tx,type,prev:tx?tail[tx]||0:0}
     if(type==='UPDATE')Object.assign(r,{page:op,after:value})
-    if(tx)track(tt,r)
-    if(type==='END_CKPT')Object.assign(r,{begin:tail[0],dpt:clone(dpt),tt:clone(tt)})
+    // The schedule calls the action Commit. Its WAL record is END (§5.3).
+    if(op==='COMMIT')r.commit=true
+    if(type==='BEGIN_CKPT')captured=scenarios[index].captureAtBegin?clone({tt,dpt}):null
+    if(type==='END_CKPT')Object.assign(r,{begin:tail[0],early:!!captured,...(captured||clone({tt,dpt}))})
     if(type==='CLR'){
       const undo=log.find(a=>a.lsn===value)
-      Object.assign(r,{page:undo.page,after:undo.before,next:undo.prev,undo:value})
+      Object.assign(r,{page:undo.page,after:undo.before,undoNxtLSN:undo.prev,undo:value})
     }
     if(r.page){
       r.before=current[r.page]
@@ -53,6 +64,7 @@ export function records(index=0){
       dpt[r.page]??=r.lsn
       if(scenarios[index].beforeCheckpoint?.[r.page]===r.lsn)delete dpt[r.page]
     }
+    track(tt,r)
     tail[tx]=r.lsn
     log.push(r)
   }
@@ -71,7 +83,7 @@ function transactionSchedule(index,source){
   }
   for(const p of scenarios[index].warmup||[])read(1,p)
   for(const r of source){
-    const op=({UPDATE:'W',COMMIT:'C',ABORT:'X',BEGIN_CKPT:'BEGIN_CKPT',END_CKPT:'END_CKPT'})[r.type]
+    const op=r.commit?'C':({UPDATE:'W',PREPARE:'P',ROLLBACK:'X',BEGIN_CKPT:'BEGIN_CKPT',END_CKPT:'END_CKPT'})[r.type]
     if(!op)continue
     if(r.page)read(r.tx,r.page)
     events.push({...r,op})
@@ -94,7 +106,7 @@ export function setup(index=0,cutoff,writes=scenarios[index].disk,pending){
     throw new Error('Invalid buffered suffix for this example')
   const log=source.slice(0,source.length-pending)
   const checkpoint=log.find(r=>r.type==='END_CKPT')
-  // Only the advanced example requires an early page write. Other page
+  // Some schedules require an early page write. Other page
   // versions selected in Experiment are saved after the snapshot.
   const minimum=checkpoint?scenarios[index].beforeCheckpoint||{}:{}
   const options=pageMap(p=>[0,...log.filter(r=>r.page===p).map(r=>r.lsn)].filter(lsn=>lsn>=(minimum[p]||0)))
@@ -113,7 +125,7 @@ function forceLog(pool,through,add,reason){
     const r=buffer.shift()
     log.push(r)
     flushed.push(r.lsn)
-    if(r.tx&&!r.page)track(tt,r)
+    if(r.type==='END')track(tt,r)
   }
   if(!flushed.length)return
   const r=log.at(-1)
@@ -184,9 +196,9 @@ function branchBefore(frame){
 export function flushBuffer(frame){
   const {state,events,add}=branchBefore(frame)
   if(!state.buffer.length)throw new Error('No pending records')
-  const commit=state.buffer.find(r=>r.type==='COMMIT')
+  const commit=state.buffer.find(r=>r.commit)
   forceLog(state,Infinity,add,commit?
-    'T'+commit.tx+' now has a durable COMMIT. Crash now and recovery will keep its changes. Only the log moved to disk.':
+    'T'+commit.tx+' has committed. Its END is durable. Crash now and recovery will keep its changes. Only the log moved to disk.':
     'All buffered records are durable. A log flush leaves the page copies on disk unchanged.')
   return events
 }
@@ -202,11 +214,6 @@ export function readPage(frame,p){
   return events
 }
 
-function track(tt,r){
-  if(r.type==='END'){delete tt[r.tx];return}
-  const status=({COMMIT:'Committing',ABORT:'Aborting',CLR:'Aborting'})[r.type]||'Running'
-  tt[r.tx]={status,last:r.lsn}
-}
 function writeLog(log,tt,tx,type,extra={}){
   // Reserve 200 and above for restart records so discarded, buffered LSNs
   // never alias an unrelated recovery record in the teaching timeline.
@@ -238,10 +245,10 @@ export function simulate(config){
       'The current buffer will disappear again. Every log record written so far, including compensation records, is durable.',
       'Use Next to crash at this exact point.')
   }else if(buffer.length){
-    const commit=buffer.find(r=>r.type==='COMMIT')
-    const warning=commit?'T'+commit.tx+' is waiting for its COMMIT to reach disk. A crash now discards it.':'A crash now discards all pending records.'
+    const commit=buffer.find(r=>r.commit)
+    const warning=commit?'T'+commit.tx+' is waiting for its commit END to reach disk. A crash now discards it.':'A crash now discards all pending records.'
     add('before',commit?'Will T'+commit.tx+'’s commit survive?':'The log buffer still has work',
-      !custom&&config.index===0?'T1 committed after the checkpoint. T2’s COMMIT is still in memory. Flush log first to make both commits durable.':warning,
+      !custom&&config.index===0?'The snapshot missed C and still lists T2 at 20. The log has T2 at 40. Select See merge to compare them.':warning,
       'WAL through LSN '+(log.at(-1)?.lsn||0)+'   ·   Buffered LSN '+buffer.map(r=>r.lsn).join(', '))
   }else if(!log.length){
     add('before','No changes have reached the log','The buffer pool may contain clean copies. Losing them has no effect on disk.')
@@ -260,7 +267,9 @@ export function simulate(config){
       ['What if rollback crashes too?', 'T2 canceled an update to C. Its compensation record at 70 survived, but disk still holds 400. T3 is also unfinished.',
        'A compensation log record (CLR) records work already undone.'],
       ['Six disk pages, three memory frames','The database read B, D, E and F. The last read replaced B’s cached copy, but B is still on disk. Select A to see a dirty page written back before replacement.',
-       'Watch writes shows the reads in order. A crash clears the cached copies and leaves all six disk pages intact.']
+       'Watch writes shows the reads in order. A crash clears the cached copies and leaves all six disk pages intact.'],
+      ['One page goes dirty twice','T1 wrote A at 20, the buffer manager saved A, then T1 wrote it again at 30. The snapshot captured that second dirty interval.',
+       'Compare the scan’s recLSN 20 with the saved recLSN 30.']
     ][config.index]
     add('before',...intro)
   }
@@ -270,7 +279,7 @@ export function simulate(config){
   const lost=buffer.splice(0)
   for(const obj of [memory,tt,dpt])for(const k of Object.keys(obj))delete obj[k]
   add('crash','Memory disappears. Disk survives.',
-    lost.length?'The crash erased buffered LSN '+lost.map(r=>r.lsn).join(', ')+'. '+(lost.some(r=>r.type==='COMMIT')?'A pending COMMIT was lost. Recovery must undo any earlier unfinished changes that survived.':'Only records in the WAL file participate in recovery.'):
+    lost.length?'The crash erased buffered LSN '+lost.map(r=>r.lsn).join(', ')+'. '+(lost.some(r=>r.commit)?'A pending commit END was lost. Recovery must undo any earlier unfinished changes that survived.':'Only records in the WAL file participate in recovery.'):
     'The buffer pool, log buffer and recovery tables vanish. The data pages, master record and write-ahead log stay on disk.',
     master?'The master record points to the checkpoint beginning at LSN '+master+'.':log.length?'Analysis will start at the first saved record, LSN '+log[0].lsn+'.':'The WAL file is empty.',
     {lost:lost.map(r=>r.lsn)})
@@ -290,6 +299,7 @@ export function simulate(config){
   }
   for(const r of log.slice(cp?log.indexOf(cp)+1:0)){
     const {tx,type,lsn,page}=r
+    const merge=analyzeRecord(tt,dpt,r)
     if(type==='BEGIN_CKPT'){
       if(!cp)add('scan','A checkpoint started at '+lsn,
         'The master record still has no checkpoint pointer. Keep scanning the full log so earlier updates are included.',
@@ -297,55 +307,60 @@ export function simulate(config){
       continue
     }
     if(type==='END_CKPT'){
-      // Snapshot at the end of this example's checkpoint. Preserve entries
-      // already observed while scanning forward from BEGIN.
-      for(const [p,rec] of Object.entries(r.dpt))dpt[p]=Math.min(dpt[p]??Infinity,rec)
-      for(const [id,t] of Object.entries(r.tt))if(!tt[id]||tt[id].last<=t.last)tt[id]=clone(t)
-      const earliest=Math.min(...Object.values(dpt))
-      const oldest=Object.keys(dpt).find(p=>dpt[p]===earliest)
-      add('checkpoint','Merge the checkpoint tables at '+lsn,
-        'Recover '+statusName(Object.keys(r.tt))+' and dirty pages '+Object.keys(r.dpt).join(', ')+'. Keep the earliest possible missing change for each page.',
-        'Analysis starts at '+(master||log[0].lsn)+'   ·   Redo starts at '+earliest+' for page '+oldest+'.',{lsn,page:oldest})
+      const overlap=Object.keys(r.tt).find(id=>merge.scan.tt[id]&&merge.scan.tt[id].last!==r.tt[id].last)
+      const missing=Object.keys(merge.scan.dpt).filter(p=>!r.dpt[p])
+      const replaced=Object.keys(r.dpt).find(p=>merge.scan.dpt[p]&&merge.scan.dpt[p]!==r.dpt[p])
+      const why=overlap?
+        'Keep T'+overlap+' at '+tt[overlap].last+' from the scan. The snapshot still says '+r.tt[overlap].last+'. '+(missing.length?'Replacing both tables would lose '+missing.join(', ')+' and skip this update during Undo.':'Add missing entries from END_CKPT.'):
+        replaced?'The scan found '+replaced+' at '+merge.scan.dpt[replaced]+'. A page flush separated the writes. The checkpoint’s recLSN '+r.dpt[replaced]+' replaces it.':
+        'Keep transactions already found by the scan. Add missing transactions and copy every saved recLSN. Keep pages found only by the scan.'
+      add('checkpoint','Merge the checkpoint tables at '+lsn,why,
+        'Figure 10   ·   Shared transaction → keep scan   ·   Shared page → use checkpoint',{lsn,merge})
       continue
     }
-    track(tt,r)
+    if(type==='OSFILE_RETURN'){
+      add('scan','Forget returned file pages','Remove pages of the returned file from the dirty page table.',r.pages.join(', '),{lsn})
+      continue
+    }
     const tag={lsn,tx,page}
     if(page){
-      const first=dpt[page]===undefined
-      dpt[page]??=lsn
-      const change=type==='CLR'?'reversal on':'update to'
-      add('scan',`Trace T${tx}’s ${change} page ${page}`,
-        first?`Record ${lsn} as ${page}’s first possibly missing change (recLSN). Track ${lsn} as T${tx}’s latest record. No page data moves yet.`:
-        `${page} already has an earlier recLSN of ${dpt[page]}. Keep it and move T${tx}’s lastLSN to ${lsn}.`,
-        'Analysis uses the log. It has not checked the actual disk pages.',tag)
-    }else if(type==='COMMIT'){
-      add('scan',`T${tx} committed`,`T${tx}’s work must survive. A durable COMMIT says the transaction succeeded even if some of its pages are missing from disk.`,
-        'A COMMIT forces the log through this entry. Page writes can wait.',tag)
-    }else if(type==='ABORT'){
-      add('scan',`T${tx} started a rollback`,`The ABORT record starts cancellation. T${tx} stays in the transaction table until END confirms that rollback finished.`,
-        'Find any compensation records before deciding how much work remains.',tag)
+      const pointer=tt[tx].undoNxtLSN
+      const isCLR=type==='CLR'
+      add('scan',isCLR?'Follow the undo pointer in CLR '+lsn:'Trace T'+tx+'’s update to page '+page,
+        isCLR?'The CLR already reversed an update. Set lastLSN to '+lsn+' and copy its UndoNxtLSN of '+pointer+' to skip that work.':
+          'T'+tx+' wrote '+page+' at '+lsn+'. Set both lastLSN and UndoNxtLSN to '+lsn+'. '+(dpt[page]===lsn?'Add the page to the dirty page table.':'Keep its existing recLSN.'),
+        'Analysis reads the WAL. No data pages move yet.',tag)
+    }else if(type==='PREPARE'){
+      add('scan','T'+tx+' is prepared','Set the state to P. A prepared transaction awaits a decision and cannot be undone as a loser.',
+        'Keep UndoNxtLSN at '+tt[tx].undoNxtLSN+'.',tag)
+    }else if(type==='ROLLBACK'){
+      add('scan','T'+tx+' started rollback','Set the state to U. ROLLBACK advances lastLSN and leaves the undo pointer unchanged.',
+        'UndoNxtLSN '+tt[tx].undoNxtLSN,tag)
     }else if(type==='END'){
-      add('scan',`T${tx} already finished`,`The END record closes T${tx}. Remove it from the transaction table. Its updates may still need Redo.`,
-        'Finished transactions never enter Undo.',tag)
+      add('scan','Close T'+tx+' at END '+lsn,r.commit?'The durable END confirms the commit. Remove T'+tx+' from the transaction table. Its pages may still need Redo.':
+        'Rollback is complete. Remove T'+tx+' from the transaction table.',
+        'END removes the transaction. The dirty page table stays unchanged.',tag)
     }
   }
-  const winners=Object.keys(tt).filter(tx=>tt[tx].status==='Committing')
-  for(const tx of winners)writeLog(log,tt,+tx,'END')
-  const losers=Object.keys(tt).map(Number)
-  for(const tx of losers)if(tt[tx].status==='Running')writeLog(log,tt,tx,'ABORT')
-  add('classify','Identify unfinished transactions',
-    (winners.length?'Close '+statusName(winners)+' with END. ':'')+
-    (losers.length?'Mark '+statusName(losers)+' for rollback. Append ABORT for any transaction still running. Their changes still participate in Redo.':'No unfinished transaction remains. There will be nothing to undo.'),
-    'The dirty page table is conservative. Some of these pages may already be current.',{generated:log.slice(cut).map(x=>x.lsn)})
+  const generated=[]
+  const {closed,losers,prepared,redoLSN}=finishAnalysis(tt,dpt,id=>{
+    generated.push(writeLog(log,tt,id,'END').lsn)
+  })
+  add('classify','Finish Analysis',
+    (closed.length?'Write the missing END for '+statusName(closed)+' with UndoNxtLSN 0. ':'')+
+    (prepared.length?'Leave '+statusName(prepared)+' prepared. ':'')+
+    (losers.length?'Undo will roll back '+statusName(losers)+'. Redo first reconstructs the full history.':'No unprepared work remains to undo.'),
+    'RedoLSN = '+(redoLSN??'none')+'   ·   Only unprepared transactions with UndoNxtLSN 0 get a missing END.',
+    {generated,closed,losers,prepared,redoLSN})
   phase=3
   const starts=Object.values(dpt)
-  const earliest=Math.min(...starts)
+  const earliest=redoLSN
   add('begin-redo',starts.length?'Begin Redo at LSN '+earliest:'No dirty pages to redo',
     starts.length?'Start with the smallest recLSN. Replay missing page changes in log order, including unfinished transactions and compensation records.':'No page changes are missing according to the reconstructed table.',
     starts.length?'min('+fmt(starts)+') = '+earliest+'   ·   Only UPDATE and CLR records change pages.':'The dirty page table is empty.',{lsn:starts.length?earliest:null})
   for(const r of log.slice(0,cut)){
     const {page:p,lsn,tx,type,after}=r
-    if(!p||lsn<earliest)continue
+    if(!p||r.redoable===false||!earliest||lsn<earliest)continue
     const tag={lsn,page:p,tx}
     if(dpt[p]===undefined||lsn<dpt[p]){
       add('skip','Skip entry '+lsn+' without reading '+p,
@@ -363,6 +378,8 @@ export function simulate(config){
     }else{
       memory[p]={value:after,lsn}
       const why=type==='CLR'?'This is a compensation record. Reapply the earlier cancellation so that it survives the new crash.':
+        prepared.includes(tx)?'Repeat this prepared transaction’s update while it waits for a decision.':
+        log.some(x=>x.type==='CLR'&&x.undo===lsn)?'Repeat the update before replaying its compensation record. The earlier rollback will be preserved.':
         losers.includes(tx)?`Even though T${tx} never committed, Redo reconstructs the exact history first. Undo will remove this change later.`:
         `T${tx} committed. This update was missing from the page, so restore its value and advance pageLSN to ${lsn}.`
       add('apply',`Replay ${p} from ${old.value} to ${after}`,why,
@@ -370,32 +387,38 @@ export function simulate(config){
     }
   }
   phase=4
-  for(const tx of losers)work[tx]=tt[tx].last
+  for(const tx of losers)work[tx]=tt[tx].undoNxtLSN
   add('begin-undo',losers.length?'Work backward through unfinished transactions':'Nothing to undo',
-    losers.length?'Start from each unfinished transaction’s lastLSN. Always visit the largest pending LSN first. Follow previous records within that transaction.':
-    'Every transaction finished. Keep the restored values.',
+    losers.length?'Read UndoNxtLSN for each unprepared transaction. Start with the largest pointer and follow the log backward.':
+    prepared.length?'Prepared transactions await a decision. Leave their changes in place.':'Every transaction finished. Keep the restored values.',
     'To undo   { '+fmt(pendingList(work))+' }')
   while(Object.keys(work).length){
     const lsn=Math.max(...Object.values(work))
     const r=record(lsn), {tx,page:p}=r
     const tag={lsn,tx,page:p}
-    const next=r.type==='CLR'?r.next:r.prev
-    if(next)work[tx]=next
-    else delete work[tx]
+    const next=r.type==='CLR'?r.undoNxtLSN:r.prev
+    function advanceUndo(){
+      tt[tx].undoNxtLSN=next
+      if(next)work[tx]=next
+      else delete work[tx]
+    }
     if(r.type==='CLR'){
+      advanceUndo()
       add('follow','Follow CLR '+lsn+' to '+(next||'the end'),
-        `This compensation already reversed entry ${r.undo}. Follow undoNextLSN to avoid undoing that update a second time.`,
-        'undoNextLSN = '+(next||'none')+'   ·   Never undo a CLR.',tag)
-    }else if(r.type==='UPDATE'){
+        `This compensation already reversed entry ${r.undo}. Follow UndoNxtLSN to avoid undoing that update a second time.`,
+        'UndoNxtLSN = '+next+'   ·   Never undo a CLR.',tag)
+    }else if(r.type==='UPDATE'&&r.undoable!==false){
       fetchPage(pool,p,add,'Undo needs this copy to reverse the unfinished change.',tag)
       const value=memory[p].value
-      const clr=writeLog(log,tt,tx,'CLR',{page:p,before:value,after:r.before,next,undo:lsn})
+      const clr=writeLog(log,tt,tx,'CLR',{page:p,before:value,after:r.before,undoNxtLSN:next,undo:lsn})
+      advanceUndo()
       memory[p]={value:r.before,lsn:clr.lsn}
       dpt[p]??=clr.lsn
       add('revert',`Undo T${tx} on ${p} from ${value} to ${r.before}`,
         `Restore the old value and log this reversal as CLR ${clr.lsn}. The page now carries that new LSN. A second crash can replay the reversal safely.`,
-        'CLR '+clr.lsn+'   ·   undoNextLSN = '+(next||'none'),{...tag,generated:[clr.lsn]})
+        'CLR '+clr.lsn+'   ·   UndoNxtLSN = '+next,{...tag,generated:[clr.lsn]})
     }else{
+      advanceUndo()
       add('follow',`Follow T${tx} back to ${next||'the beginning'}`,
         `Entry ${lsn} is an ${r.type} record. It changes no page, so follow its prevLSN to the previous record of T${tx}.`,
         'prevLSN = '+(next||'none'),tag)
@@ -410,10 +433,10 @@ export function simulate(config){
   phase=5
   const values=pages.map(p=>p+' = '+(memory[p]||disk[p]).value).join('   ·   ')
   const written=pages.filter(p=>memory[p]&&memory[p].lsn!==disk[p].lsn)
-  const committed=log.filter(r=>r.type==='COMMIT').map(r=>r.tx)
-  const summary=committed.length?'Only changes from '+statusName(committed)+' survive.':'No transaction committed. All pages have their original values.'
+  const committed=log.filter(r=>r.commit).map(r=>r.tx)
+  const summary=prepared.length?statusName(prepared)+' remains prepared. Its changes await a decision.':committed.length?'Only changes from '+statusName(committed)+' survive.':'No transaction committed. All pages have their original values.'
   const result=config.index===0&&committed.includes(1)&&!committed.includes(2)&&log.some(r=>r.type==='UPDATE'&&r.page==='C')?
-    'T1 committed, so A keeps 150. T2 has no durable COMMIT, so B and C return to 200 and 300.':config.index===0&&committed.includes(2)?
+    'T1 committed, so A keeps 150. T2 has no durable commit END, so B and C return to 200 and 300.':config.index===0&&committed.includes(2)?
     'Both commits reached the WAL. Keep A at 150, B at 260 and C at 370.':summary
   add('complete','Recovery is complete',result+(written.length?
     ' The log protects the repairs until the pages reach disk.':' Disk already has the recovered pages.'),values)
@@ -448,7 +471,7 @@ export function writeFrames(config){
     forceLog(pool,lsn,add,'Page '+p+' needs the WAL through '+lsn+'. Write the pending records in order before saving the page.')
     disk[p]=clone(memory[p]);delete dpt[p]
     const r=source.find(row=>row.lsn===lsn)
-    const reason=tt[r.tx]?.status==='Running'?
+    const reason=tt[r.tx]?.state==='U'?
       'T'+r.tx+' has not committed. Undo can restore the old value from the durable log if a crash happens now.':
       'The log for this version is durable. The stored page now matches memory.'
     add('flush','Write page '+p+' to disk',reason,
@@ -476,21 +499,22 @@ export function writeFrames(config){
     if(p){
       track(tt,r)
       memory[p]={value:after,lsn};dpt[p]??=lsn
-    }else if(type==='COMMIT')tt[tx]={status:'Pending',last:lsn}
-    const commit=type==='COMMIT'
+    }else if(r.commit)tt[tx]={...tt[tx],pending:true,last:lsn}
+    else if(tx)track(tt,r)
+    const commit=r.commit
     const during=p&&cp&&lsn>cp.begin&&lsn<cp.lsn
-    add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):'Stage '+type+' in the log buffer',
-      during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. END will capture this update in both tables.':
+    add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
+      during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. '+(cp.early?'The table copies are already frozen. Only the scan will see this update.':'The checkpoint will capture this change.'):
       p?'The value changes from '+r.before+' to '+after+'. Keep LSN '+lsn+' in memory until a log flush. The page must wait for this record before it can reach disk.':
       type==='BEGIN_CKPT'?'The checkpoint begins at LSN '+lsn+'. Transactions can keep working while the recovery tables are captured.':
-      type==='END_CKPT'?'Copy the transaction table (TT) and dirty page table (DPT) into END_CKPT. This log record is still in memory.':
-      commit?'T'+tx+' requested a commit. It is safe to report success only after its COMMIT reaches the WAL file.':'Record '+lsn+' is still in memory. A crash now would discard it.',
+      type==='END_CKPT'?(r.early?'Write the earlier table copies into END_CKPT. T2 is still at 20 and C is missing. Compare this buffered record with live memory.':'Copy both tables into END_CKPT. This log record is still in memory.'):
+      commit?'T'+tx+' has an END record in memory. Its commit succeeds only after this record reaches the WAL file.':'Record '+lsn+' is still in memory. A crash now would discard it.',
       'Buffered LSN '+buffer.map(x=>x.lsn).join(', ')+'   ·   flushedLSN '+(log.at(-1)?.lsn||0),tag)
     if(i>=source.length-pending)continue
     const beforeSnapshot=cp&&lsn<cp.lsn
     if(p){
       if(beforeSnapshot&&scenarios[index].beforeCheckpoint?.[p]===lsn)save(p)
-      else if(target[p].lsn===lsn&&!(beforeSnapshot&&cp.dpt[p]))save(p)
+      else if(target[p].lsn===lsn&&!(beforeSnapshot&&(cp.early||cp.dpt[p])))save(p)
     }
     const boundary=i+1===source.length-pending
     if(!p||boundary||buffer.length>=logCapacity){
@@ -498,10 +522,16 @@ export function writeFrames(config){
         type==='END_CKPT'?'The WAL now holds both tables inside END_CKPT. Select the row to inspect the snapshots. The master pointer can now change.':
         type==='BEGIN_CKPT'?'The checkpoint starts here. Other transactions may still change pages while it runs.':
         type==='END'?'Remove T'+tx+' from the transaction table. Its pages may still need Redo.':
-        type==='ABORT'?'T'+tx+' is rolling back. Follow its previous records until all updates are reversed.':
-        type==='CLR'?'The reversal and its undoNextLSN are now safe if rollback is interrupted.':
+        type==='PREPARE'?'The prepared state is durable. Wait for the commit or rollback decision.':
+        type==='ROLLBACK'?'T'+tx+' is rolling back. Follow its previous records until all updates are reversed.':
+        type==='CLR'?'The reversal and its UndoNxtLSN are now safe if rollback is interrupted.':
         'The log writer saves the pending records in order. This makes the changes recoverable without writing any data pages.'
       forceLog(pool,Infinity,add,reason)
+    }
+    if(type==='BEGIN_CKPT'&&cp?.early){
+      add('capture','Copy the tables while work continues',
+        'Copy T1 and T2 plus dirty pages A and B. T2 will write C next. That update can reach the WAL before END_CKPT without entering these copies.',
+        'Frozen for END_CKPT   ·   T1 at 10, T2 at 20   ·   A at 10, B at 20',{lsn,captured:{tt,dpt}})
     }
     if(type==='END_CKPT'){
       // Record the moment between forcing END and advancing the master.

@@ -2,10 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {scenarios,pages,records,simulate,setup,writeFrames,crashAgain,base,readPage,capacity,operationState,flushBuffer,logCapacity} from '../sim/engine.js'
 
-// Independent oracle for the examples' exclusive writes. A durable COMMIT
-// means the last UPDATE by that transaction must survive.
+// The latest writes of committed or still-prepared transactions survive restart.
 function expected(log) {
-  const commits=new Set(log.filter(r=>r.type==='COMMIT').map(r=>r.tx))
+  const commits=new Set()
+  for(const r of log){
+    if(r.commit||r.type==='PREPARE')commits.add(r.tx)
+    if(r.type==='ROLLBACK')commits.delete(r.tx)
+  }
   const values={...base}
   for(const r of log)if(r.type==='UPDATE'&&commits.has(r.tx))values[r.page]=r.after
   return values
@@ -34,7 +37,13 @@ function verify(trace,wanted){
   trace.forEach(verifyPool)
   const done=trace.at(-2),saved=trace.at(-1)
   assert.equal(done.op,'complete')
-  assert.deepEqual(done.tt,{})
+  const prepared=new Set()
+  for(const r of done.log){
+    if(r.type==='PREPARE')prepared.add(r.tx)
+    if(['ROLLBACK','END'].includes(r.type))prepared.delete(r.tx)
+  }
+  assert.deepEqual(Object.keys(done.tt).map(Number),[...prepared])
+  for(const t of Object.values(done.tt))assert.equal(t.state,'P')
   assert.deepEqual(done.work,{})
   assert.deepEqual(saved.dpt,{})
   for(const p of pages){
@@ -48,7 +57,7 @@ function verify(trace,wanted){
     const source=saved.log.find(rec=>rec.lsn===r.undo)
     assert.equal(source.type,'UPDATE')
     assert.equal(r.after,source.before)
-    assert.equal(r.next,source.prev)
+    assert.equal(r.undoNxtLSN,source.prev)
   }
 }
 
@@ -77,7 +86,10 @@ test('A checkpoint can point back to earlier writes and skip a clean version wit
 test('After an interrupted rollback, an old CLR is replayed and followed rather than undone',()=>{
   const f=simulate(setup(2))
   assert.equal(f.find(s=>s.op==='apply'&&s.lsn===70).memory.C.value,300)
-  assert.deepEqual(f.find(s=>s.op==='follow'&&s.lsn===70).work,{2:20,3:40})
+  const scan=f.find(s=>s.op==='scan'&&s.lsn===70)
+  assert.deepEqual(scan.tt[2],{state:'U',last:70,undoNxtLSN:20})
+  assert.deepEqual(f.find(s=>s.op==='begin-undo').work,{2:20,3:40})
+  assert.ok(!f.some(s=>s.op==='follow'&&s.lsn===70))
   assert.deepEqual(f.filter(s=>s.op==='revert').map(s=>s.lsn),[40,20])
 })
 for(const [index,example] of scenarios.entries()){
@@ -94,8 +106,9 @@ for(const [index,example] of scenarios.entries()){
           const end=writes.at(-1)
           for(const step of writes.filter(f=>f.op==='checkpoint')){
             const snapshot=step.log.at(-1)
-            assert.deepEqual(snapshot.tt,step.tt)
-            assert.deepEqual(snapshot.dpt,step.dpt)
+            const copy=snapshot.early?writes.find(f=>f.op==='capture'):step
+            assert.deepEqual(snapshot.tt,copy.tt)
+            assert.deepEqual(snapshot.dpt,copy.dpt)
           }
           for(const k of ['log','memory','disk','tt','dpt','slots','lru','buffer','count','schedule'])assert.deepEqual(end[k],original[k])
           assert.deepEqual(original,config)
@@ -143,14 +156,14 @@ test('Analysis merges updates made during a checkpoint and keeps historical copi
   assert.equal(snap.begin,60)
   assert.equal(snap.tt[2].last,70)
   assert.deepEqual(snap.dpt,{A:20,C:70})
-  assert.equal(frames[0].tt[2].last,100)
+  assert.equal(frames[0].tt[2],undefined)
   assert.deepEqual(frames[1].tt,{})
   assert.deepEqual(frames[3].dpt,{C:70})
   assert.deepEqual(frames[4].dpt,{C:70,A:20})
   assert.deepEqual(frames.at(-1).log.find(r=>r.lsn===80),snap)
 })
 test('A buffered commit disappears on crash and its effects are rolled back',()=>{
-  const pending=writeFrames(setup()).find(f=>f.buffer[0]?.type==='COMMIT')
+  const pending=writeFrames(setup()).find(f=>f.buffer[0]?.commit)
   assert.equal(pending.log.at(-1).lsn,50)
   assert.equal(pending.buffer[0].lsn,60)
   const restart=simulate({...pending,index:0,cutoff:pending.log.length})
@@ -163,12 +176,20 @@ test('Every displayed table and ToUndo number has a corresponding record',()=>{
     const config=setup(i)
     for(const f of [...writeFrames(config),...simulate(config)]){
       const records=[...f.log,...f.buffer]
-      for(const [tx,t] of Object.entries(f.tt))
-        assert.ok(records.some(r=>r.lsn===t.last&&r.tx===+tx))
+      for(const table of [f.tt,...records.filter(r=>r.tt).map(r=>r.tt)]){
+        for(const [tx,t] of Object.entries(table)){
+          assert.ok(records.some(r=>r.lsn===t.last&&r.tx===+tx))
+          assert.ok(t.undoNxtLSN===0||records.some(r=>r.lsn===t.undoNxtLSN&&r.tx===+tx))
+          assert.ok(t.undoNxtLSN<=t.last)
+        }
+      }
       for(const [p,rec] of Object.entries(f.dpt))
         assert.ok(records.some(r=>r.page===p&&r.lsn===rec))
-      for(const [tx,n] of Object.entries(f.work))
+      for(const [tx,n] of Object.entries(f.work)){
+        assert.equal(f.tt[tx].undoNxtLSN,n)
+        assert.equal(f.tt[tx].state,'U')
         assert.ok(f.log.some(r=>r.lsn===n&&r.tx===+tx))
+      }
       if(f.master)assert.ok(f.log.some(r=>r.type==='BEGIN_CKPT'&&r.lsn===f.master))
     }
   }
@@ -231,7 +252,7 @@ test('Two buffered entries are lost together and cannot alias restart records',(
   const trace=simulate(setup())
   const [before,crash]=trace
   assert.deepEqual(before.buffer.map(r=>r.lsn),[70,80])
-  assert.equal(before.tt[2].status,'Pending')
+  assert.deepEqual(before.tt[2],{pending:true,state:'U',last:80,undoNxtLSN:70})
   assert.equal(before.memory.C.value,370)
   assert.equal(before.log.at(-1).lsn,60)
   assert.deepEqual(crash.buffer,[])
@@ -250,7 +271,7 @@ test('A batch flush commits T2 without writing its data pages',()=>{
   assert.deepEqual(flushed.disk,before.disk)
   assert.deepEqual(flushed.memory,before.memory)
   assert.deepEqual(flushed.buffer,[])
-  assert.equal(flushed.tt[2].status,'Committing')
+  assert.equal(flushed.tt[2],undefined)
   assert.equal(operationState(flushed,10),'Durable')
   const result=simulate({...flushed,index:0,cutoff:8})
   verify(result,{...base,A:150,B:260,C:370})
@@ -301,10 +322,11 @@ test('Basic recovery publishes a fuzzy checkpoint between updates and keeps its 
   assert.deepEqual(c.schedule.map(r=>r.lsn||r.op),['R',10,'R',20,30,'R',40,50,60,70,80])
   assert.equal(cp.prev,0)
   assert.deepEqual([cp.type,cp.begin,cp.lsn],['END_CKPT',30,50])
-  assert.deepEqual(cp.tt,{1:{status:'Running',last:10},2:{status:'Running',last:40}})
-  assert.deepEqual(cp.dpt,{A:10,B:20,C:40})
-  assert.deepEqual(saved.tt,cp.tt)
-  assert.deepEqual(saved.dpt,cp.dpt)
+  assert.deepEqual(cp.tt,{1:{state:'U',last:10,undoNxtLSN:10},2:{state:'U',last:20,undoNxtLSN:20}})
+  assert.deepEqual(cp.dpt,{A:10,B:20})
+  assert.deepEqual(frames.find(f=>f.op==='capture').captured,{tt:cp.tt,dpt:cp.dpt})
+  assert.equal(saved.tt[2].last,40)
+  assert.deepEqual(saved.dpt,{A:10,B:20,C:40})
   assert.equal(saved.disk.B.lsn,0)
   assert.equal(c.disk.B.lsn,20)
   assert.equal(frames[publication-1],saved)
@@ -315,8 +337,14 @@ test('Basic recovery publishes a fuzzy checkpoint between updates and keeps its 
   assert.ok(trace.every(f=>f.master===30))
   assert.equal(trace[2].lsn,30)
   assert.deepEqual(trace[3].dpt,{C:40})
-  assert.deepEqual(trace[4].dpt,cp.dpt)
-  assert.deepEqual(trace[4].tt,cp.tt)
+  assert.deepEqual(trace[4].merge.scan,{tt:trace[3].tt,dpt:trace[3].dpt})
+  assert.deepEqual(trace[4].merge.saved,{tt:cp.tt,dpt:cp.dpt})
+  assert.deepEqual(trace[4].dpt,{...cp.dpt,C:40})
+  assert.deepEqual(trace[4].tt,{1:cp.tt[1],2:{state:'U',last:40,undoNxtLSN:40}})
+  assert.equal(trace[5].tt[1],undefined)
+  assert.equal(trace[5].lsn,60)
+  assert.deepEqual(trace[6].generated,[])
+  assert.deepEqual(trace.find(f=>f.op==='begin-undo').work,{2:40})
   assert.equal(trace.find(f=>f.op==='begin-redo').lsn,10)
   assert.deepEqual(trace.at(-1).log.find(r=>r.lsn===50),cp)
 })

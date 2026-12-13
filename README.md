@@ -2,7 +2,9 @@
 
 **Developed by Wook-Shin Han & Codex**
 
-Explore how a database recovers from a crash. Follow a log record from memory to disk, open a checkpoint and compare the changes that survive with those that get rolled back.
+Open **Basic recovery** and select **See merge →** beside the transaction table. The log says T2 updated C at LSN 40. The checkpoint still has T2 at 20 and no entry for C. Which values should survive restart analysis?
+
+[See the merge](checkpoint-merge.png) · [Watch the walkthrough](checkpoint-walkthrough.mp4) · [Read Figure 10 in Mohan et al. (1992), p. 124](https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31)
 
 ![The ARIES simulator showing memory, disk and the transaction schedule](simulator.png)
 
@@ -18,7 +20,7 @@ python3 -m venv .venv
 .venv/bin/python -m streamlit run streamlit_app.py
 ```
 
-For [Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy), select GitHub repository `wscrony/Aries`, branch `main` and entrypoint `streamlit_app.py`. The suggested subdomain is `aries`, subject to availability. The app loads the bundled `index.html` and runs the simulation in the browser. No secrets or external database are required. Rebuild and commit `index.html` when changing the simulator source.
+For [Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy), select GitHub repository `wscrony/Aries`, branch `main` and entrypoint `streamlit_app.py`. Choose an available subdomain under **App URL**. The app loads the bundled `index.html` and runs the simulation in the browser. No secrets or external database are required. Rebuild and commit `index.html` when changing the simulator source.
 
 ## Follow an animated step
 
@@ -29,26 +31,50 @@ Select **Play** or advance with the arrow keys. Each step has two or three numbe
 - **Redo** compares pageLSN with the candidate LSN. A replay shows the old value changing into the recovered value. A skip leaves the value alone.
 - **Undo** follows the transaction chain and records each reversal in a new CLR.
 
-## Follow the default checkpoint
+## Why the default checkpoint needs a merge
 
 **Basic recovery** opens just before the crash. The master record points to **LSN 30**, the beginning of the last published checkpoint. The checkpoint tables are at **LSN 50**. The end of the durable WAL is **flushedLSN 60**.
 
-Select **LSN 50 · END_CKPT** in the WAL file. Its **TT · 2** and **DPT · 3** badges count entries in the two snapshots inside this record. The master record holds just the pointer to BEGIN_CKPT. Choose a saved entry to compare it with memory. For example, the saved T2 lastLSN is 40 while the live T2 lastLSN is 80. B was dirty when the snapshot was taken, then written to disk before the crash.
-
-![The transaction table and dirty page table inside END_CKPT at LSN 50](checkpoint-tables.png)
-
-Select **Play** to rewind and watch all the writes, the crash and recovery. **Watch writes** pauses just before the crash. Choose **Master record → Watch checkpoint** for a shorter replay that pauses as the pointer changes. You can also [watch the recorded walkthrough](checkpoint-walkthrough.mp4).
+Choose **Watch writes** to see how the snapshot falls behind. **Master record → Watch checkpoint** jumps to the checkpoint and pauses when its pointer changes. **Play** from the opening screen runs the entire example.
 
 | LSN | What happens |
 | --- | --- |
-| 10, 20 | T1 writes A and T2 writes B. Both pages are dirty. |
-| 30 | BEGIN_CKPT starts a fuzzy checkpoint. Transactions can keep working. |
-| 40 | T2 updates C to 340 while the checkpoint is in progress. |
-| 50 | END_CKPT captures T1 and T2 and the dirty pages A, B and C. Once the WAL is durable through 50, the simulator sets the master record to 30. The buffer manager then writes B to disk. |
-| 60 | T1’s commit reaches the WAL. |
-| 70, 80 | T2 updates C again and requests a commit. Both records are still buffered when the crash occurs. |
+| 10, 20 | T1 writes A and T2 writes B. Both pages become dirty. |
+| 30 | BEGIN_CKPT opens the checkpoint. The simulator copies the transaction table (TT) and dirty page table (DPT) before the next update. |
+| 40 | T2 changes C from 300 to 340. The live tables advance while the copies stay frozen. |
+| 50 | END_CKPT contains those earlier copies. After the log is durable through 50, the master record points to 30. The buffer manager then saves B to disk. |
+| 60 | T1 commits. Its END record reaches disk. |
+| 70, 80 | T2 updates C again and requests a commit. Both records are still buffered at the crash. |
 
-**Analysis** follows the master record to 30 and scans forward. At 50, it merges the saved tables with what it has seen. **Redo** starts at 10 because A’s earliest possibly missing update predates the checkpoint. To see the difference, crash immediately after saving END but before updating the master record. Analysis then starts at the first saved record because no earlier checkpoint has been published.
+Select **END_CKPT at 50** in the WAL to inspect its two TT entries and two DPT entries. Select any saved row to compare it with the live tables. T2 has lastLSN 20 in the snapshot, 80 in memory just before the crash and 40 in the surviving update log.
+
+![Saved checkpoint rows including both transaction pointers](checkpoint-tables.png)
+
+### Restart analysis, Figure 10
+
+Analysis starts with empty tables and reads the master record. It visits BEGIN_CKPT at 30 and scans forward once. At 40, it finds T2 and C. At 50, it merges the saved rows into the scan. **See merge →** jumps to this exact step. Select a row to see why its value wins.
+
+| Entry | Scan before 50 | Saved at 50 | Result |
+| --- | --- | --- | --- |
+| T1 · lastLSN / UndoNxtLSN | — | 10 / 10 | Insert 10 / 10 |
+| T2 · lastLSN / UndoNxtLSN | 40 / 40 | 20 / 20 | Keep 40 / 40 |
+| A · recLSN | — | 10 | Insert 10 |
+| B · recLSN | — | 20 | Insert 20 |
+| C · recLSN | 40 | — | Keep 40 |
+
+![Scanned entries, saved entries and the actual merge result](checkpoint-merge.png)
+
+Replacing both tables with the snapshot would omit C from Redo and start T2’s Undo at 20, skipping 40. Using only the scan would miss A’s committed update. At 60, T1’s END removes it from the TT. A stays in the DPT, so Redo starts at 10. Try crashing just after END_CKPT reaches disk and before the master record changes. With no published checkpoint yet, this example scans from the first log record.
+
+The rules differ by table. An existing transaction keeps its entire scanned row. A saved page supplies its recLSN even if the scan already has that page. Entries found only by the scan survive. Select [Dirty twice](index.html#twice) and **See merge →** for [the page case](dirty-twice.png). A write at 20, a page flush, then another write at 30 leave the scan at 20 and the checkpoint at 30. The merged recLSN is 30, so Redo begins at 30.
+
+### Follow UndoNxtLSN
+
+The transaction table shows the transaction’s state, lastLSN and UndoNxtLSN. Select a transaction to follow either pointer. U means unprepared. P means prepared and awaiting a decision. The schedule calls the commit operation **Commit**. Its log record is **END · commit**. An END removes the transaction. Analysis writes a missing END only for a U transaction whose UndoNxtLSN is zero.
+
+In **Basic recovery**, choose **Undo** and advance one step. Undo reverses C at 40 and writes compensation log record (CLR) 200. T2 now has lastLSN 200 and UndoNxtLSN 20. Select **Crash again** here. Analysis copies the CLR’s pointer. Undo resumes with B at 20. After CLR 210, the pointer is zero. A crash before END now leaves only the missing END to write for T2.
+
+![T2 after the first CLR showing lastLSN 200 and UndoNxtLSN 20](undo-pointer.png)
 
 **C. Mohan** is the [main inventor of ARIES](https://www.sigmod.org/publications/dblp/db/conf/vldb/award1999.html). Select his portrait in the header for a larger view and a link to the [1992 ARIES paper at IBM Research](https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging). The build embeds the supplied portrait from `sim/assets/c-mohan.png` so the photo works offline.
 
@@ -64,7 +90,7 @@ Phones show both log tables first. Tap **Explain** above the playback controls f
 
 Will a commit survive if its log record is still in memory?
 
-In **Basic recovery**, T1's COMMIT is safe at LSN 60. Its page A still holds 100 on disk and 150 in memory. T2's update to B already reached disk. The WAL file also holds T2's first update to C at LSN 40, from 300 to 340. The log buffer holds two more records, T2's second update to C from 340 to 370 at LSN 70 and its COMMIT request at LSN 80.
+In **Basic recovery**, T1's commit is durable at LSN 60. Its page A still holds 100 on disk and 150 in memory. T2's update to B already reached disk. The WAL file also holds T2's first update to C at LSN 40, from 300 to 340. The log buffer holds two more records, T2's second update to C from 340 to 370 at LSN 70 and its commit request at LSN 80.
 
 Try both paths from the opening screen. Use the circular restart arrow between runs.
 
@@ -101,9 +127,9 @@ Mint badges on disk indicate pages with a cached copy. Gray badges indicate disk
 
 ## Follow the recovery tables
 
-Select a transaction or a dirty page entry to see its lastLSN or recLSN and open the corresponding record. The log follows the current operation. Use the arrows to browse a long log. During Undo, select a ToUndo number to find its transaction and position in the queue.
+Select a transaction or dirty page to see lastLSN, UndoNxtLSN or recLSN and open the corresponding record. The log follows the current operation. Use the arrows to browse a long log. During Undo, select a ToUndo number to find its transaction and position in the queue.
 
-Try [Checkpoint](index.html#checkpoint) for a second example with three transactions. It points to BEGIN_CKPT at 60. T2 then changes C at 70. END_CKPT at 80 saves both tables. The buttons next to END_CKPT in the disk header show entries saved in this log record. Select the saved T2 entry to compare its lastLSN of 70 with the live value of 100. Use **Watch writes** to see the pointer change only after the checkpoint is durable.
+Try [Checkpoint](index.html#checkpoint) for a second example with three transactions. It points to BEGIN_CKPT at 60. T2 then changes C at 70. END_CKPT at 80 saves both tables. The buttons next to END_CKPT in the disk header show entries saved in this log record. Select the saved T2 entry to see lastLSN 70. The durable commit at 100 has already removed T2 from the live table. For a prepared transaction, use **Experiment** to crash at PREPARE 40. Use **Watch writes** to see the pointer change only after the checkpoint is durable.
 
 ## Explore
 
@@ -111,6 +137,7 @@ Try [Checkpoint](index.html#checkpoint) for a second example with three transact
 | --- | --- |
 | Space, Play or Pause | Start, pause or resume playback |
 | Replay step or R | Repeat the current explanation without advancing |
+| See merge → | Jump to the checkpoint comparison during Analysis |
 | END_CKPT | Inspect the transaction table and dirty page table saved in this log record |
 | Master record → Watch checkpoint | Follow the creation and publication of the checkpoint |
 | Left or Right arrow | Move one operation backward or forward |
@@ -127,20 +154,22 @@ Try [Checkpoint](index.html#checkpoint) for a second example with three transact
 | Original run | Return to the exact step where you triggered the extra crash |
 | Guide or ? | Review terms, recovery rules and controls |
 
-Try **Experiment** in Basic recovery. Set the crash point to LSN 20 and leave B on disk at 260. T1 has no COMMIT yet, so A also goes back to its original value.
+Try **Experiment** in Basic recovery. Set the crash point to LSN 20 and leave B on disk at 260. T1 has yet to commit, so A also goes back to its original value.
 
 In **Checkpoint**, Analysis begins at LSN 60. Redo starts at LSN 20 because the checkpoint lists an older change to A that may still be missing.
 
-In **Interrupted rollback**, follow T2's CLR at LSN 70. Redo can repeat that reversal. Undo follows its undoNextLSN to 20, skipping the change already reversed. To try this yourself in Basic recovery, select **Crash again** right after the first CLR appears during Undo.
+In **Interrupted rollback**, follow T2's CLR at LSN 70. Redo can repeat that reversal. Analysis copies its UndoNxtLSN of 20. Undo visits T3 at 40 and T2 at 20, skipping the change already reversed. To try this yourself in Basic recovery, select **Crash again** right after the first CLR appears during Undo.
 
 ## Model and source
 
-Each of the six preallocated pages holds one integer. The examples use exclusive writes. During normal execution, the log buffer holds up to three records. A flush saves a batch in order. A dirty page eviction forces the log through that page's pageLSN before the write. A crash discards any records still buffered. Recovery records start at LSN 200 to keep them distinct from discarded entries in the replay. During recovery the simulator flushes each new record within the same step. One update occurs between the two checkpoint records. For these examples both tables are captured at END_CKPT. In a fuzzy checkpoint the snapshot can reflect a point between BEGIN_CKPT and END_CKPT. The model leaves out page allocation, physical byte offsets, lock management and background writes during recovery. Flushing all repaired pages is optional after ARIES recovery.
+Each of the six preallocated pages holds one integer. The examples use exclusive writes. During normal execution, the log buffer holds up to three records. A flush saves a batch in order. A dirty page eviction forces the log through that page's pageLSN before the write. A crash discards any records still buffered. Recovery records start at LSN 200 to keep them distinct from discarded entries in the replay. During recovery the simulator flushes each new record within the same step. Basic recovery captures both tables just after BEGIN_CKPT. The other checkpoint examples capture them just before END_CKPT. The analysis routine models a returned file by its page list. The simulator demonstrates the prepared state without simulating a distributed commit coordinator. The model leaves out page allocation, physical byte offsets, lock management and background writes during recovery. Flushing all repaired pages is optional after ARIES recovery.
 
 For further reading, see [UC Berkeley CS 186, Recovery](https://cs186berkeley.net/notes/note14/).
 
 Run `npm ci`, `npm test` and `npm run build` from this directory to install dependencies, run the tests and rebuild the standalone simulator. The build embeds the licenses for Space Grotesk and IBM Plex Mono.
 
+- `sim/analysis.js` implements the Figure 10 record rules, merge decisions and end-of-scan processing.
+- `test/analysis.test.js` checks both merge rules, prepare and rollback, returned pages, and restart after CLRs.
 - `sim/engine.js` generates the log, normal execution, recovery snapshots and restart branches.
 - `sim/steps.js` derives the numbered explanations from the previous and current snapshots.
 - `sim/motion.js` animates the linked records and page values independently of recovery state.
@@ -148,4 +177,4 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.
 - `test/board.test.js` checks log placement, checkpoint and restart visibility, and the records discarded at each crash.
 - `sim/index.html`, `sim/ui.js` and `sim/ui.css` provide the interface and explanations.
-- `test/simulator.test.js` checks all 224 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during each default recovery.
+- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during each default recovery.

@@ -7,7 +7,8 @@ const key=(id,content,style='',label='')=>'<button class="'+style+'" data-device
 const badge=(p,active)=>'<span class="letter'+(active?' cached':'')+'">'+p+'</span>'
 const row=(id,style,label,html,r={})=>`<button class="line ${style}" data-device="${id}" aria-label="${label}"${r.lsn?' data-record="'+r.lsn+'"':''}${r.page?' data-pg="'+r.page+'"':''}>${html}</button>`
 const cols=names=>names.map(n=>'<span>'+n+'</span>').join('')
-const showStatus=s=>s==='Committing'?'Committed':s
+export const stateName=t=>t.state==='P'?'Prepared':'Unprepared'
+export const recordName=r=>r.commit?'END · commit':r.type==='CLR'?'CLR ↪ '+r.undoNxtLSN:r.type
 const all=(q,fn)=>document.querySelectorAll(q).forEach(fn)
 
 // Scroll within the log or workload only. An automatic step should never
@@ -40,13 +41,13 @@ function record(f,r,ram){
   const end=r.type==='END_CKPT'
   const nt=end?Object.keys(r.tt).length:0,nd=end?Object.keys(r.dpt).length:0
   const change=r.page?r.before+'<span class="arrow">→</span>'+r.after:'—'
-  const label='LSN '+r.lsn+', '+(r.tx?'T'+r.tx+' ':'')+r.type+(r.page?' page '+r.page+' from '+r.before+' to '+r.after:'')+
+  const label='LSN '+r.lsn+', '+(r.tx?'T'+r.tx+' ':'')+r.type+(r.commit?' commit':r.type==='CLR'?', UndoNxtLSN '+r.undoNxtLSN:'')+(r.page?' page '+r.page+' from '+r.before+' to '+r.after:'')+
     (end?', transaction table with '+nt+' entries and dirty page table with '+nd+' entries':', previous LSN '+(r.prev||'none'))+(ram?', in memory':', saved on disk')
   const payload=end?
     '<span class="checkpoint-data"><span>TT · '+nt+'</span><span>DPT · '+nd+'</span><i aria-hidden="true">›</i></span>':
     '<span>'+(r.page||'—')+'</span><span>'+change+'</span><span>'+(r.prev||'—')+'</span>'
   return row((ram?'buffered-':'lsn-')+r.lsn,style,label,
-    '<b>'+r.lsn+'</b><span>'+tx(r.tx)+'</span><span class="kind '+r.type+'">'+r.type+'</span>'+payload,r)
+    '<b>'+r.lsn+'</b><span>'+tx(r.tx)+'</span><span class="kind '+r.type+(r.commit?' commit':'')+'">'+recordName(r)+'</span>'+payload,r)
 }
 
 // Reuse the very same rows and handlers when showing both logs in full.
@@ -106,8 +107,8 @@ function copies(f){
 function recoveryTables(f){
   const empty=f.phase===1?'Cleared':'No entries'
   $('live-tx').innerHTML=Object.entries(f.tt).map(([id,t])=>row('tt-'+id,'tt-line'+(+id===f.tx?' on':''),
-    'T'+id+', '+showStatus(t.status)+', lastLSN '+t.last,
-    '<span>'+tx(id)+'</span><span class="status '+t.status+'">'+showStatus(t.status)+'</span><span>'+t.last+'</span>',
+    'T'+id+', '+stateName(t)+', lastLSN '+t.last+', UndoNxtLSN '+t.undoNxtLSN,
+    '<span>'+tx(id)+'</span><span class="status '+t.state+'" title="'+stateName(t)+'">'+t.state+'</span><span class="last">'+t.last+'</span><span class="undo-nxt">'+t.undoNxtLSN+'</span>',
     {lsn:t.last})).join('')||none(empty)
   $('live-dirty').innerHTML=pages.filter(p=>f.dpt[p]).map(p=>row('dpt-'+p,'dirty-line'+(f.page===p?' on':''),
     'Page '+p+', recLSN '+f.dpt[p],'<span>'+badge(p,!!f.memory[p])+'</span><span>'+f.dpt[p]+'</span>',
@@ -119,7 +120,7 @@ export function operationLabel(r){
   if(r.op==='END_CKPT')return 'End checkpoint'
   if(r.op==='R')return 'Read '+r.page
   if(r.op==='W')return 'Write '+r.page+' = '+r.after
-  return r.op==='C'?'Commit':'Abort'
+  return r.op==='C'?'Commit':r.op==='P'?'Prepare':'Rollback'
 }
 export const transactionIds=ops=>[...new Set(ops.map(op=>op.tx).filter(Boolean))].sort()
 export function operationCells(ids,r,cls){
@@ -127,11 +128,38 @@ export function operationCells(ids,r,cls){
   if(!r.tx)return '<span class="'+cls+' checkpoint-event" style="grid-column:span '+ids.length+'">'+title+'</span>'
   return ids.map(id=>id===r.tx?'<span class="'+cls+' t'+id+'">'+title+'</span>':'<span></span>').join('')
 }
+// A merge row compares two inputs captured before the merge, then the
+// actual output. Source selection follows the field's rule even on ties.
+export function mergeTable(f){
+  const {scan,saved}=f.merge
+  function section(kind,title){
+    const tx=kind==='tt'
+    const val=v=>tx?v?.last:v
+    const keys=Object.keys(f[kind]).sort()
+    return '<div class="merge-header"><span>'+title+'</span><span>Scan</span><span>Saved</span><span>Result</span></div>'+
+      keys.map(k=>{
+        const a=val(scan[kind][k]),b=val(saved[kind][k]),out=val(f[kind][k])
+        const source=(tx?a!==undefined:b===undefined)?'scan':'saved'
+        const name=tx?'T'+k:k
+        const cell=(n,origin)=>'<span class="'+(origin===source?'chosen':n==null?'absent':n!==out?'unused':'')+'">'+(n??'—')+'</span>'
+        return key('merge-'+kind+'-'+k,'<span>'+name+'</span>'+cell(a,'scan')+cell(b,'saved')+'<b>'+out+'</b>',
+          'merge-row from-'+source,name+' · '+title+' · scan '+(a??'absent')+', saved '+(b??'absent')+', use '+out+' from '+source)
+      }).join('')
+  }
+  return section('tt','TT · lastLSN')+section('dpt','DPT · recLSN')
+}
 function workload(f,at){
+  $('workload').classList.toggle('merging',!!f.merge)
+  $('workload').setAttribute('aria-label',f.merge?'Checkpoint merge':'Workload replay')
+  $('merge-view').hidden=!f.merge
+  $('merge-view').innerHTML=f.merge?mergeTable(f):''
+  $('schedule-grid').hidden=!!f.merge
+  $('schedule-title').textContent=f.merge?'Checkpoint merge':'Transaction schedule'
+  $('schedule').title=f.merge?'Open transaction schedule (S)':'Open full transaction schedule (S)'
   const ids=transactionIds(f.schedule)
   $('workload').classList.toggle('with-checkpoint',f.schedule.some(op=>!op.tx))
   $('workload').style.setProperty('--txs',Math.max(ids.length,1))
-  $('ops-count').textContent=f.schedule.length>9?f.schedule.length+' ops':''
+  $('ops-count').textContent=f.merge?'Schedule':f.schedule.length>9?f.schedule.length+' ops':''
   $('event-head').innerHTML='<span>#</span>'+ids.map(tx).join('')+'<span>LSN</span>'
   const list=$('events'),old=list.scrollTop
   list.innerHTML=f.schedule.map((r,i)=>{
@@ -162,7 +190,7 @@ export function createBoard(activate,icon){
   $('wal').addEventListener('scroll',navigation)
   new ResizeObserver(navigation).observe($('wal'))
   $('open-log').innerHTML=icon('focus',16)
-  $('schedule').innerHTML=icon('timeline',20)+'Transaction schedule<span id="ops-count"></span>'+icon('focus',16)
+  $('schedule').innerHTML=icon('timeline',20)+'<span id="schedule-title">Transaction schedule</span><span id="ops-count"></span>'+icon('focus',16)
   board.addEventListener('click',e=>{
     const control=e.target.closest('[data-device]')
     if(control)activate(control.dataset.device)

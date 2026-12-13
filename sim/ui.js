@@ -1,5 +1,5 @@
 import {operationState,flushBuffer,logCapacity,readPage,capacity,writeFrames,phases,pages,setup,scenarios,records,pageVersion,simulate,crashAgain} from './engine.js'
-import {createBoard,logDetails,transactionIds,operationLabel,operationCells} from './board.js'
+import {createBoard,logDetails,recordName,stateName,transactionIds,operationLabel,operationCells} from './board.js'
 import {createMotion} from './motion.js'
 
 const $=id=>document.getElementById(id)
@@ -32,10 +32,17 @@ const shapes={
 const icon=(name,w=18)=>`<svg aria-hidden="true" width="${w}" height="${w}" viewBox="0 0 24 24" fill="${['play','pause','next','prev'].includes(name)?'currentColor':'none'}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${shapes[name]}"/></svg>`
 const phaseIcons=['before','flash','scan','forward','undo','result']
 const colors=['#067462','#bc3b30','#295eb9','#08735c','#7043b2','#067462']
-let scenario=location.hash==='#checkpoint'?1:location.hash==='#rollback'?2:location.hash==='#buffer'?3:0
+let scenario=location.hash==='#checkpoint'?1:location.hash==='#rollback'?2:location.hash==='#buffer'?3:location.hash==='#twice'?4:0
 let config=setup(scenario),trace=simulate(config),at=0,playing=false,timer,prior=null
 const modal=$('dialog')
 const now=()=>trace[at]
+const mergeStep=()=>trace.findIndex(f=>f.merge)
+$('see-merge').onclick=()=>{
+  const step=mergeStep()
+  if(step===-1)return
+  go(step)
+  if(matchMedia('(max-width:991px)').matches)$('workload').scrollIntoView({block:'center'})
+}
 const basicPreview=()=>at===0&&!prior&&scenario===0&&now().op==='before'&&config.cutoff===scenarios[0].rows.length&&!trace.some(f=>f.manual)
 const checkpointScenario=()=>scenarios[scenario].rows.some(([,op])=>op==='BEGIN_CKPT')?scenario:1
 const first=phase=>trace.findIndex(f=>f.phase===phase)
@@ -81,7 +88,7 @@ $('phases').innerHTML=phases.map((p,i)=>`<button data-phase="${i}" style="--phas
 const eyeButtons=[...document.querySelectorAll('[data-phase]')]
 const tips={
   log:['Write-ahead log','A durable list of changes in time order. LSN means log sequence number. Each update records the previous value and the new value. The log through a change must reach stable storage before that page can be written to disk.','Choose a row to inspect the previous record in that transaction and jump to a related step.'],
-  tt:['Transaction table','Tracks unfinished transactions. Running means that no final decision has been logged. Pending means the commit is still buffered. Committed means the commit is durable but cleanup is pending. Aborting means rollback has begun.','lastLSN locates the latest log record for this transaction. Undo follows its chain of previous records. END removes the transaction.'],
+  tt:['Transaction table','U means unprepared. P means prepared and awaiting a decision. A durable END removes the transaction.','lastLSN points to the most recent log record. UndoNxtLSN points to the next record to visit during rollback. A CLR moves this pointer past the update it already undid. Zero means no undo work remains.'],
   dpt:['Dirty page table','A dirty page has changes in memory that may be missing from disk. recLSN is the earliest change that might need to be replayed for it. The smallest recLSN is where Redo starts.','Analysis rebuilds a conservative list. It may include pages already saved. Redo checks the pageLSN to avoid applying a change twice.']
 }
 function presentLog(f){
@@ -105,7 +112,7 @@ function presentLog(f){
     if(i===f.cut)rows.push('<tr class="divider"><td colspan="4">After restart</td></tr>')
     const change=r.type==='END_CKPT'?'TT · '+Object.keys(r.tt).length+' &nbsp; DPT · '+Object.keys(r.dpt).length:r.page?`${pageText(r.page)} ${r.before}<span class="faint">→</span>${r.after}`:'—'
     const highlight=r.lsn===f.lsn?'on':(f.generated?.includes(r.lsn)||f.flushed?.includes(r.lsn))?'added':''
-    const type=({BEGIN_CKPT:'BEGIN CKPT',END_CKPT:'END CKPT'})[r.type]||r.type
+    const type=({BEGIN_CKPT:'BEGIN CKPT',END_CKPT:'END CKPT'})[r.type]||recordName(r)
     rows.push(`<tr class="${highlight}" data-lsn="${r.lsn}" tabindex="0" title="Inspect entry ${r.lsn}"><td>${r.lsn}</td><td>${txText(r.tx)}</td><td><span class="kind ${r.type}">${type}</span></td><td>${change}</td></tr>`)
   }
   $('log').innerHTML=rows.join('')||empty('Waiting for the first write',4)
@@ -117,14 +124,14 @@ function presentLog(f){
     if(y<32)scroll.scrollTop+=y-32
     else if(y+target.offsetHeight>scroll.clientHeight)scroll.scrollTop+=y+target.offsetHeight-scroll.clientHeight
   }
-  const trs=Object.entries(f.tt).map(([id,t])=>`<tr tabindex="0" data-item="tt-${id}" class="${+id===f.tx?'on':''}"><td>${txText(id)}</td><td><span class="status ${t.status}">${t.status==='Committing'?'Committed':t.status}</span></td><td>${t.last}</td></tr>`)
-  $('tx').innerHTML=trs.join('')||empty(f.phase===1?'Lost in the crash':'No open transactions')
+  const trs=Object.entries(f.tt).map(([id,t])=>'<tr tabindex="0" data-item="tt-'+id+'" class="'+(+id===f.tx?'on':'')+'"><td>'+txText(id)+'</td><td>'+t.state+'</td><td>'+t.last+'</td><td>'+t.undoNxtLSN+'</td></tr>')
+  $('tx').innerHTML=trs.join('')||empty(f.phase===1?'Lost in the crash':'No open transactions',4)
   $('dirty').innerHTML=pages.filter(p=>f.dpt[p]).map(p=>`<tr tabindex="0" data-item="dpt-${p}" class="${p===f.page?'on':''}"><td>${pageText(p)} Page ${p}</td><td>${f.dpt[p]}</td></tr>`).join('')||
     empty(f.phase===1?'Lost in the crash':'No dirty pages',2)
   $('queue').innerHTML=f.phase===4&&pending.length?'ToUndo  '+pending.map(n=>'<button data-item="pending-'+n+'">'+n+'</button>').join(' '):''
 }
 function decorate(text){
-  return text.replace(/\b(T[123]|pageLSN|recLSN|lastLSN|prevLSN|undoNextLSN|COMMIT|ABORT|END|CLR)\b/g,v=>'<strong>'+v+'</strong>')
+  return text.replace(/\b(T[123]|pageLSN|recLSN|lastLSN|prevLSN|UndoNxtLSN|PREPARE|ROLLBACK|END|CLR)\b/g,v=>'<strong>'+v+'</strong>')
 }
 function render(){
   const f=now(),end=trace.length-1
@@ -132,7 +139,7 @@ function render(){
   document.body.dataset.phase=f.phase
   const name=scenarios[scenario].name
   $('scenario').title=name
-  $('scenario').innerHTML=icon('layers',17)+'<span>'+name+'</span><span class="short">'+['Basic','Checkpoint','Rollback','Buffer'][scenario]+'</span>'+icon('menu',15)
+  $('scenario').innerHTML=icon('layers',17)+'<span>'+name+'</span><span class="short">'+['Basic','Checkpoint','Rollback','Buffer','Twice'][scenario]+'</span>'+icon('menu',15)
   eyeButtons.forEach((b,i)=>{
     b.classList.toggle('past',i<f.phase)
     b.setAttribute('aria-current',i===f.phase?'step':'false')
@@ -143,9 +150,10 @@ function render(){
   $('phase').textContent=phases[f.phase]+(count>1?' · '+(1+at-first(f.phase))+' / '+count:'')
   $('counter').textContent='Step '+number(at+1)+' / '+number(trace.length)
   const preview=basicPreview()
-  $('title').textContent=preview?'Two transactions cross a checkpoint':f.title
-  $('why').innerHTML=decorate(preview?'Play from the first write through recovery, or choose Crash now. '+f.why:f.why)
+  $('title').textContent=preview?'Why merge a fuzzy checkpoint?':f.title
+  $('why').innerHTML=decorate(preview?'Play from the beginning or crash now. '+f.why:f.why)
   $('detail').textContent=f.detail
+  $('see-merge').hidden=mergeStep()===-1||!!f.merge||!!f.setup
   $('prev').disabled=at===0
   $('next').disabled=at===end
   $('reset').disabled=at===0&&!f.setup
@@ -192,7 +200,7 @@ function advance(){
 function queue(rest){
   clearTimeout(timer)
   const f=now()
-  const duration=f.manual?4400:Math.max(5300,Math.min(8400,(f.why.length+f.title.length)*48))
+  const duration=f.merge?12500:f.manual?4400:Math.max(5300,Math.min(8400,(f.why.length+f.title.length)*48))
   const delay=rest??duration/speed
   deadline=performance.now()+delay
   timer=setTimeout(advance,delay)
@@ -294,10 +302,10 @@ $('mohan').onclick=()=>{
   modal.querySelector('.author-photo').src=$('portrait').src
 }
 function guide(){
-  open('How recovery works',`<p>ARIES is a way to recover a database after a crash. A <b>transaction</b> is a group of changes that must succeed or fail together. A <b>COMMIT</b> makes that group final. ARIES keeps committed changes and removes unfinished ones.</p>
-  <h3>Watch a checkpoint</h3><p>Basic recovery opens just before the crash. Press <b>Play</b> to rewind and watch the entire run. T1 and T2 write A and B before BEGIN at 30. T2 writes C while the checkpoint is open. END at 50 saves both tables. Only then does the master record point to 30. Choose <b>Master record → Watch checkpoint</b> to pause at that change.</p>
+  open('How recovery works',`<p>ARIES is a way to recover a database after a crash. A <b>transaction</b> is a group of changes that must succeed or fail together. A commit becomes final when its <b>END</b> record is durable. ARIES keeps committed changes and removes unfinished ones.</p>
+  <h3>Watch a checkpoint</h3><p>Basic recovery opens just before the crash. Press <b>Play</b> to rewind and watch the entire run. T1 and T2 write A and B before BEGIN at 30. ARIES takes copies while T2 is still at 20. T2 writes C at 40. END_CKPT at 50 saves the earlier copies, which omit C. Only then does the master record point to 30. Choose <b>Master record → Watch checkpoint</b> to pause at that change.</p>
   <h3>Follow the numbers</h3><p>Follow the numbered highlights in order. The matching captions below the tables show what to read, compare or change. Moving labels trace copied values and log references. Press <b>R</b> or <b>Replay step</b> to watch the current step again without advancing. Select 0.5× for a slower walkthrough.</p>
-  <h3>Try both outcomes</h3><p>In Basic recovery, compare <b>Crash now</b> with <b>Flush log</b> followed by a crash. A buffered COMMIT is a request. It becomes durable when the log writer saves it. Restart with the circular arrow to repeat the experiment.</p>
+  <h3>Try both outcomes</h3><p>In Basic recovery, compare <b>Crash now</b> with <b>Flush log</b> followed by a crash. The schedule calls the action Commit. The log marks it with END. Until END reaches the WAL, the commit can be lost. Restart with the circular arrow to repeat the experiment.</p>
   <h3>Read the transaction schedule</h3><p>Read the rows from top to bottom, one operation at a time. Each transaction has its own column. Checkpoint rows span all columns. Select a row to revisit that operation, or press S to see the full schedule. Amber marks a buffered record. A crossed-out LSN was lost in the crash. Reads create no WAL entries. ARIES does not consult the schedule during recovery.</p>
   <h3>Follow one page</h3><p>Press <b>Play</b> or use the arrow keys. Compare the same page in memory and on disk. Choose <b>Watch writes</b> to see how the copies diverge and pause just before the crash. Select a page or a log entry for a closer look.</p>
   <h3>Compare the two logs</h3><p><b>Memory</b> holds the log buffer, buffer pool, transaction table, dirty page table and ToUndo. <b>Disk</b> keeps the WAL file, data pages and master record. The END_CKPT row in the WAL holds snapshots of the transaction table (TT) and dirty page table (DPT). Its badges count the entries in each snapshot. Select the row to see them. Hover over a row to trace related entries, or select it for details.</p>
@@ -306,11 +314,14 @@ function guide(){
   <h3>Read a page</h3><p>The letter identifies the page. The large number is its value. <b>pageLSN</b> is the last log sequence number reflected in that version. Zero means the original version.</p>
   <h3>Why values disagree</h3><p>Memory disappears in a crash. Disk and the write-ahead log survive. A commit makes the transaction’s log durable, while its pages can be saved later. An unfinished transaction’s page can reach disk early.</p>
   <h3>1 · Analysis</h3><p>Read the master record. Follow it to BEGIN_CHECKPOINT, then scan forward and merge the saved tables at END_CHECKPOINT. If the pointer is empty, start at the first record. Find unfinished transactions and pages that might be missing changes on disk. For each such page, <b>recLSN</b> is the earliest change it might need.</p>
+  <h3>Try See merge</h3><p>Compare the scan, the saved entries and the result. For a transaction already in memory, keep the entire scanned row. For each saved page, copy its recLSN even if it is larger. Pages seen only in the scan stay in memory. Try <b>Dirty twice</b> to see recLSN move from 20 to 30.</p>
+  <p>U means unprepared. P means prepared. Analysis writes a missing END only when a U transaction has UndoNxtLSN 0. Prepared transactions wait for a decision.</p>
+  <a class="paper" href="https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 10, page 124 ↗</a>
   <h3>2 · Redo</h3><p>Start at the smallest recLSN. Ignore changes outside the dirty page table or before the page’s recLSN. Replay an update or CLR only if pageLSN is lower than the record’s LSN. Include unfinished work.</p>
-  <h3>3 · Undo</h3><p>Visit the highest pending LSN first. Undo unfinished changes in reverse order, writing a compensation log record (CLR) for each reversal. A CLR points to the next record to visit and is never undone.</p>
+  <h3>3 · Undo</h3><p>Start with the largest UndoNxtLSN among unprepared transactions. A CLR updates lastLSN to its own LSN and moves UndoNxtLSN back to the next record. Undo unfinished changes in reverse order, writing a compensation log record (CLR) for each reversal. A CLR points to the next record to visit and is never undone.</p>
   <h3>Try an experiment</h3><p>Choose a crash point and saved versions with <b>Experiment</b>. During Undo, select <b>Crash again</b> after a CLR appears. Restart from the surviving log and disk, then use <b>Original run</b> to return.</p>
   <h3>Controls</h3><p>Space plays or pauses. Left and Right move one step. Home and End jump to the first and last steps. Scroll the WAL file or press [ and ] to browse the log. Inspect data opens the full list.</p>
-  <h3>Model assumptions</h3><p>Each page holds one value. The log buffer holds up to three records. The log writer flushes a prefix for page writes, commits and scheduled log writes. During recovery, new records are flushed in the same step. Restart records use LSNs from 200 to keep them distinct from lost entries. The checkpoint captures both tables at END. This example omits page allocation, byte offsets, lock management and background writes during recovery.</p>`,button('close','Got it','primary'),'Field guide')
+  <h3>Model assumptions</h3><p>Each page holds one value. The log buffer holds up to three records. The log writer flushes a prefix for page writes, commits and scheduled log writes. During recovery, new records are flushed in the same step. Restart records use LSNs from 200 to keep them distinct from lost entries. Basic recovery copies the tables just after BEGIN_CKPT. Other scenarios copy them immediately before END_CKPT. This example omits page allocation, byte offsets, lock management and background writes during recovery.</p>`,button('close','Got it','primary'),'Field guide')
 }
 function inspect(p){
   const f=now(),m=f.memory[p],d=f.disk[p],slot=f.slots.indexOf(p)
@@ -336,18 +347,18 @@ function entry(lsn){
   if(!r){if(now().buffer.some(rec=>rec.lsn===lsn))showBuffered(lsn);return}
   const meaning={
     UPDATE:`T${r.tx} changed page ${r.page} from ${r.before} to ${r.after}. Redo can restore the new value. Undo can use the old value if this transaction did not commit.`,
-    CLR:`T${r.tx} reversed entry ${r.undo} on ${r.page}. This record restores ${r.after} during Redo. Undo follows undoNextLSN to ${r.next||'the end of the transaction'}.`,
+    CLR:`T${r.tx} reversed entry ${r.undo} on ${r.page}. This record restores ${r.after} during Redo. Undo follows UndoNxtLSN to ${r.undoNxtLSN||'the end of the transaction'}.`,
     BEGIN_CKPT:'A checkpoint starts here. Only after the matching END_CHECKPOINT is durable can the master record point here.',
     END_CKPT:'This WAL record contains both table snapshots. Later updates change only the live tables. '+(now().master===r.begin?'The master record points to BEGIN_CKPT at LSN '+r.begin+'.':'The master pointer has not been updated yet.'),
-    COMMIT:'The transaction succeeded. Its log is durable, even if a modified page has not been written to disk yet.',
-    ABORT:'Cancellation has started. Follow the earlier records of this transaction until its updates are undone.',
-    END:'All work for this transaction has finished. Its entry can be removed from the transaction table.'
+    PREPARE:'The transaction awaits a commit or rollback decision. While prepared, its work is protected from restart Undo.',
+    ROLLBACK:'Cancellation has started. Follow the earlier records of this transaction until its updates are undone.',
+    END:r.commit?'This END records a commit. Its log is durable even if data pages still need Redo. Remove the transaction from the table.':'Rollback finished. The END record removes this transaction from the table.'
   }[r.type]
-  const extra=r.type==='END_CKPT'?snapshotDetails(r):r.tx?`<div class="pairs"><span>Transaction <b>T${r.tx}</b></span><span>prevLSN <b>${r.prev||'None'}</b></span>${r.type==='CLR'?'<span>undoNextLSN <b>'+(r.next||'None')+'</b></span>':''}</div>`:''
+  const extra=r.type==='END_CKPT'?snapshotDetails(r):r.tx?`<div class="pairs"><span>Transaction <b>T${r.tx}</b></span><span>prevLSN <b>${r.prev||'None'}</b></span>${r.type==='CLR'?'<span>UndoNxtLSN <b>'+(r.undoNxtLSN)+'</b></span>':''}</div>`:''
   const end=r.type==='BEGIN_CKPT'?[...now().log,...now().buffer].find(rec=>rec.begin===lsn):null
-  const pointers=[[end?.lsn,'END_CKPT · TT + DPT'],[r.prev,'prevLSN'],[r.next,'undoNextLSN'],[r.begin,'BEGIN checkpoint'],[r.undo,'Reversed update']].filter(([n])=>n).map(([n,label])=>button('row-'+n,label+' · LSN '+n+icon('right',16),'link')).join('')
+  const pointers=[[end?.lsn,'END_CKPT · TT + DPT'],[r.prev,'prevLSN'],[r.undoNxtLSN,'UndoNxtLSN'],[r.begin,'BEGIN checkpoint'],[r.undo,'Reversed update']].filter(([n])=>n).map(([n,label])=>button('row-'+n,label+' · LSN '+n+icon('right',16),'link')).join('')
   const links=trace.map((s,i)=>[s,i]).filter(([s])=>(s.lsn===lsn&&s.op!=='begin-redo')||s.generated?.includes(lsn))
-  open('LSN '+lsn+' · '+r.type,`<p>${meaning}</p>${extra}${pointers}${links.length?'<h3>Jump to a step</h3>':''}`+links.map(([s,i])=>button('go-'+i,number(i+1)+' · '+phases[s.phase]+' · '+s.title+icon('right',15),'link')).join(''),button('close','Close'),'Log inspector')
+  open('LSN '+lsn+' · '+recordName(r),`<p>${meaning}</p>${extra}${pointers}${links.length?'<h3>Jump to a step</h3>':''}`+links.map(([s,i])=>button('go-'+i,number(i+1)+' · '+phases[s.phase]+' · '+s.title+icon('right',15),'link')).join(''),button('close','Close'),'Log inspector')
 }
 function revisit(i){
   if(!now().schedule[i])return
@@ -381,12 +392,12 @@ function showSchedule(){
 function showBuffered(lsn){
   const f=now(),r=f.buffer.find(x=>x.lsn===lsn)
   if(!r)return
-  const pending=r.type==='COMMIT'?'The transaction requested a commit. A crash before this record reaches disk will leave the transaction unfinished.':
+  const pending=r.commit?'The transaction requested a commit. A crash before this record reaches disk will leave the transaction unfinished.':
     r.type==='END_CKPT'?'These table copies are still in memory. A crash now would discard the checkpoint.':
     r.type==='BEGIN_CKPT'?'The checkpoint has started. The master record will change only after the END record reaches disk.':
     r.page?'Page '+r.page+' changed from '+r.before+' to '+r.after+' in memory. Its disk copy cannot advance to this version until LSN '+r.lsn+' is durable.':'This record is still volatile.'
   const index=f.schedule.findIndex(e=>e.lsn===r.lsn)
-  open('LSN '+r.lsn+' · '+r.type,'<p>'+pending+'</p><div class="pairs"><span>'+(r.tx?'T'+r.tx:'System')+'</span><span>flushedLSN <b>'+(f.log.at(-1)?.lsn||0)+'</b></span></div>'+
+  open('LSN '+r.lsn+' · '+recordName(r),'<p>'+pending+'</p><div class="pairs"><span>'+(r.tx?'T'+r.tx:'System')+'</span><span>flushedLSN <b>'+(f.log.at(-1)?.lsn||0)+'</b></span></div>'+
     (r.type==='END_CKPT'?snapshotDetails(r)+button('row-'+r.begin,'BEGIN checkpoint · LSN '+r.begin+icon('right',16),'link'):'')+
     (r.prev?button('row-'+r.prev,'prevLSN · '+r.prev+icon('right',16),'link'):'')+
     (index!==-1?button('event-'+index,'Revisit schedule step '+(index+1)+icon('right',16),'link'):''),
@@ -395,7 +406,7 @@ function showBuffered(lsn){
 function experiments(){
   const example=records(scenario)
   open('Change the crash point',`<p>Choose the last operation and which page versions reached disk. Try different log flush points for the last commit in Basic recovery.</p>
-   <label class="field">Crash immediately after<select id="cut">${example.map((r,i)=>opt(i+1,'LSN '+r.lsn+' · '+(r.tx?'T'+r.tx+' ':'')+r.type+(r.page?' '+r.page:''),config.cutoff===i+1)).join('')}</select></label>
+   <label class="field">Crash immediately after<select id="cut">${example.map((r,i)=>opt(i+1,'LSN '+r.lsn+' · '+(r.tx?'T'+r.tx+' ':'')+recordName(r)+(r.page?' '+r.page:''),config.cutoff===i+1)).join('')}</select></label>
    <label id="pending-field" class="field" hidden>Durable log through<select id="hold"></select></label>
    <h3>Versions on disk</h3><div id="versions"></div>
    <p class="note">Each saved version must exist in the durable log. The checkpoint saves recovery tables in the log. Data pages can still be dirty.</p>`,
@@ -487,9 +498,10 @@ render()
 function snapshotDetails(record){
   const txs=Object.entries(record.tt),dirty=Object.entries(record.dpt)
   const savedRow=(id,cells)=>button('item-saved-'+id,cells.map(v=>'<span>'+v+'</span>').join('')+icon('right',14),'saved-row')
-  return '<div class="checkpoint-tables"><section><h3>Transaction table <small>TT</small></h3>'+
-    '<div class="saved-head"><span>Tx</span><span>Status</span><span>lastLSN</span></div>'+
-    (txs.map(([id,t])=>savedRow('tt-'+id,[txText(id),t.status,t.last])).join('')||'<p>No open transactions</p>')+
+  return (record.early?'<p class="snapshot-note">Copied after BEGIN_CKPT at '+record.begin+'. T2 was at 20. Its write to C at 40 came later.</p>':'')+
+    '<div class="checkpoint-tables"><section><h3>Transaction table <small>TT</small></h3>'+
+    '<div class="saved-head"><span>Tx</span><span>State</span><span>lastLSN</span><span>UndoNxtLSN</span></div>'+
+    (txs.map(([id,t])=>savedRow('tt-'+id,[txText(id),t.state,t.last,t.undoNxtLSN])).join('')||'<p>No open transactions</p>')+
     '</section><section><h3>Dirty page table <small>DPT</small></h3>'+
     '<div class="saved-head"><span>Page</span><span>recLSN</span></div>'+
     (dirty.map(([p,n])=>savedRow('dpt-'+p,[p,n])).join('')||'<p>No dirty pages</p>')+
@@ -511,6 +523,22 @@ function selectDevice(id){
   const row=(lsn,label)=>button('row-'+lsn,label+icon('right',16),'link')
   const room=['disk','master','snapshot'].includes(id)?'Disk · Persistent':'Memory · Volatile'
   const detail=(title,content,action=button('close','Close'))=>open(title,content,action,room)
+  if(id.startsWith('merge-')&&f.merge){
+    const [,kind,k]=id.split('-')
+    const isTT=kind==='tt',name=isTT?'T'+k:'Page '+k
+    const {scan,saved}=f.merge
+    const a=scan[kind][k],b=saved[kind][k]
+    const value=v=>v==null?'—':isTT?v.last+' / '+v.undoNxtLSN:v
+    const rule=isTT?(a?
+      (b&&a.undoNxtLSN!==b.undoNxtLSN?'Keep the scanned row. Copying the saved pointer would start Undo at '+b.undoNxtLSN+' and skip '+a.undoNxtLSN+'.':'The scan already has this transaction. Keep the whole row, including both pointers.'):
+      'The scan missed this transaction. Insert the checkpoint row.'):
+      (b?'Copy the saved recLSN, even if the scan has a different value.':'The snapshot missed this page. Keep its scanned recLSN.')
+    open(name+' · Merge decision','<p>'+rule+'</p><h3>'+(isTT?'lastLSN / UndoNxtLSN':'recLSN')+'</h3>'+
+      '<div class="pairs">'+[['Scan',a],['Saved',b],['Result',f[kind][k]]].map(([label,v])=>'<span>'+label+' <b>'+value(v)+'</b></span>').join('')+'</div>'+
+      (b?button('item-saved-'+kind+'-'+k,'Inspect saved entry'+icon('right',16),'link'):'')+
+      button('item-'+kind+'-'+k,'Inspect merged entry'+icon('right',16),'link'),button('close','Close'),'Figure 10 · END_CKPT '+f.lsn)
+    return
+  }
   if(id.startsWith('pending-')){
     const lsn=+id.split('-')[1]
     const r=f.log.find(r=>r.lsn===lsn)
@@ -526,17 +554,18 @@ function selectDevice(id){
     if(!source)return
     const tx=kind==='tt',t=source[kind][k],n=tx?t.last:t
     const label=tx?'T'+k:'Page '+k,field=tx?'lastLSN':'recLSN'
-    const state=tx?(t.status==='Committing'?'Committed':t.status):'Possibly dirty'
+    const state=tx?t.state+' · '+stateName(t)+(t.pending?' · Commit pending':''):'Possibly dirty'
     const heading=(tx?'Transaction table':'Dirty page table')+' · '+label
     const where=saved?(cp?'WAL file':'Log buffer')+' · END_CKPT at LSN '+source.lsn:room
-    const message=tx?'The latest record for '+label+(saved?' at this checkpoint was ':' is ')+n+'. Older records are linked by prevLSN.':
+    const message=tx?'The latest record for '+label+(saved?' at capture was ':' is ')+n+'. '+(t.undoNxtLSN?'If rollback is required, visit LSN '+t.undoNxtLSN+' next.':'Zero means that rollback has no more work.'):
       'The first change that may need replay for '+k+' is at '+n+'. Redo still checks pageLSN before applying it.'
-    const links=row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)
+    const links=row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)+
+      (tx&&t.undoNxtLSN?row(t.undoNxtLSN,'Open UndoNxtLSN · LSN '+t.undoNxtLSN):'')
     const live=f[kind][k],other=cp?.[kind][k]
     const compare=saved?live:other
     const sourceLabel=saved?'Current memory':'Checkpoint copy'
-    const compareLink=compare?button('item-'+(saved?'':'saved-')+kind+'-'+k,sourceLabel+' · '+field+' '+(compare.last??compare)+icon('right',16),'link'):'<p>'+sourceLabel+' has no entry for '+label+'.</p>'
-    open(heading,'<div class="pairs"><span>'+state+'</span><span>'+field+' <b>'+n+'</b></span></div><p>'+message+'</p>'+
+    const compareLink=compare?button('item-'+(saved?'':'saved-')+kind+'-'+k,sourceLabel+' · '+field+' '+(compare.last??compare)+(tx?' · UndoNxtLSN '+compare.undoNxtLSN:'')+icon('right',16),'link'):'<p>'+sourceLabel+' has no entry for '+label+'.</p>'
+    open(heading,'<div class="pairs"><span>'+state+'</span><span>'+field+' <b>'+n+'</b></span>'+(tx?'<span>UndoNxtLSN <b>'+t.undoNxtLSN+'</b></span>':'')+'</div><p>'+message+'</p>'+
       links+(tx?'':button('page-'+k,'Compare memory and disk for page '+k+icon('right',16),'link'))+
       (cp||saved?'<h3>'+sourceLabel+'</h3>'+compareLink:'')+
       (saved?row(source.lsn,'View both tables in END_CKPT · LSN '+source.lsn):''),button('close','Close'),where)
@@ -579,7 +608,7 @@ function selectDevice(id){
   }
   if(id==='buffer'){
     const last=f.log.at(-1)?.lsn||0
-    const buffered=f.buffer.map(r=>row(r.lsn,'LSN '+r.lsn+' · '+(r.tx?'T'+r.tx+' ':'')+r.type+(r.page?' '+r.page+' '+r.before+' → '+r.after:''))).join('')
+    const buffered=f.buffer.map(r=>row(r.lsn,'LSN '+r.lsn+' · '+(r.tx?'T'+r.tx+' ':'')+recordName(r)+(r.page?' '+r.page+' '+r.before+' → '+r.after:''))).join('')
     detail('Log buffer','<p>Records wait here in LSN order. A page can reach disk only when its pageLSN is at most the flushedLSN.</p>'+
       '<h3>'+(buffered?'Waiting to flush · '+f.buffer.length+' / '+logCapacity:f.phase===1?'Lost in crash':'No pending records')+'</h3>'+buffered+
       '<p>'+(f.phase===1?'The in-memory flushedLSN is gone. On restart, read the end of the durable log.':'flushedLSN is '+last+'. '+(last?'This is the last record that reached disk.':'The WAL file is still empty.'))+'</p>'+
@@ -600,7 +629,7 @@ function selectDevice(id){
     detail(title,help.map(s=>'<p>'+s+'</p>').join('')+'<h3>Current entries</h3>'+
       (values.map(([k,t])=>{
         const n=t.last??t
-        const label=id==='tt'?'T'+k+' · '+t.status+' · lastLSN '+n:'Page '+k+' · recLSN '+n
+        const label=id==='tt'?'T'+k+' · '+t.state+' · lastLSN '+n+' · UndoNxtLSN '+t.undoNxtLSN:'Page '+k+' · recLSN '+n
         return row(n,label+(f.buffer.some(r=>r.lsn===n)?' · buffered':''))
       }).join('')||'<p>'+(f.phase===1?'Lost in the crash. Analysis will rebuild this table.':'No entries.')+'</p>'))
   }

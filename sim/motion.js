@@ -157,17 +157,34 @@ export function createMotion(board){
       for(const [id,t] of Object.entries(f.tt)){
         const row=resolved('#live-tx [data-device="tt-'+id+'"]')
         if(!prev.tt[id])reveal(row,beat(1))
-        else if(prev.tt[id].last!==t.last)changeValue(row.lastElementChild,prev.tt[id].last,beat(1))
+        else{
+          changeValue(row.querySelector('.last'),prev.tt[id].last,beat(1))
+          changeValue(row.querySelector('.undo-nxt'),prev.tt[id].undoNxtLSN,beat(1))
+        }
       }
-      for(const key of Object.keys(f.dpt))if(!prev.dpt[key])
-        reveal(resolved('#live-dirty [data-pg="'+key+'"]'),beat(2))
+      for(const key of Object.keys(f.dpt)){
+        const row=resolved('#live-dirty [data-pg="'+key+'"]')
+        if(!prev.dpt[key])reveal(row,beat(2))
+        else if(prev.dpt[key]!==f.dpt[key])changeValue(row.lastElementChild,prev.dpt[key],beat(2))
+      }
+    }
+    if(f.merge){
+      for(const el of document.querySelectorAll('#merge-view .merge-row b')){
+        const tt=el.closest('button').dataset.device.startsWith('merge-tt')
+        reveal(el,beat(tt?1:2))
+      }
+    }
+    if(op==='revert'||op==='follow'){
+      const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
+      if(row){
+        changeValue(row.querySelector('.last'),prev.tt[f.tx].last,beat(2))
+        changeValue(row.querySelector('.undo-nxt'),prev.tt[f.tx].undoNxtLSN,beat(2))
+      }
     }
     if(op==='publish'){
       changeValue(resolved('#disk-meta [data-device="master"] b'),'Pending',beat(2),'old-pointer')
     }
     if(f.flushed){
-      const commit=f.log.find(r=>f.flushed.includes(r.lsn)&&r.type==='COMMIT')
-      if(commit)changeValue(resolved('#live-tx [data-device="tt-'+commit.tx+'"] .status'),'Pending',beat(2),'old-status')
       changeValue(resolved('#ram-meta [data-device="buffer"] b'),prev.log.at(-1)?.lsn||0,beat(2),'old-register')
     }
     if(f.flushed||f.generated?.length){

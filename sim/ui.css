@@ -108,9 +108,8 @@ main{padding:0 var(--pad) var(--gap)}
 .log-line>:last-child:not(:first-child){color:var(--muted)}
 .tx,.status,.kind,.dirty,.clean,.residency,.free>span:last-child{font:600 var(--sz)/1.2 Space,sans-serif;letter-spacing:-.01em}
 .kind{font-size:calc(var(--sz) - 1px);color:#435165;letter-spacing:.012em}
-.kind.COMMIT,.Committing,.clean{color:var(--mint)}
+.clean{color:var(--mint)}
 .kind.CLR{color:#8154a8}
-.kind.ABORT,.Aborting{color:var(--red)}
 .kind.BEGIN_CKPT,.kind.END_CKPT{font-size:calc(var(--sz) - 1.6px);letter-spacing:-.02em}
 .t1{color:#235bb8;--wash:#eaf1ff}
 .t2{color:#a44b0d;--wash:#fff0df}
@@ -255,7 +254,6 @@ dialog.schedule-view{width:min(94vw,620px)}
 .op-status.Upcoming,.op-status.Read{color:var(--muted)}
 .op-status.Lost{color:var(--red)}
 .speed{border-radius:7px}
-#volatile-log .COMMIT{color:var(--amber)}
 
 @media(min-width:992px){
   :root{--rh:clamp(27px,calc(4.7vh - 7px),46px)}
@@ -473,7 +471,6 @@ dialog.expanded-logs{width:min(96vw,715px)}
 .expanded-logs h3{padding:10px var(--cell);margin:0;background:var(--tint);color:var(--tone);border-radius:7px 7px 0 0}
 .expanded-logs .line{height:39px}
 .expanded-logs .col-head{height:32px;position:sticky;top:0}
-.expanded-logs .memory .COMMIT{color:var(--amber)}
 .restart-marker{text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-size:11px;padding:6px var(--cell);background:var(--bg)}
 @media(min-width:992px) and (max-width:1059px){
   :root{--pad:14px;--cell:10px}
@@ -619,7 +616,7 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
   #mohan{height:36px}
   #portrait{width:30px;height:30px}
 }
-@media(max-width:420px){
+@media(max-width:420px),(min-width:992px) and (max-width:1059px){
   #scenario .short{display:inline}
   #scenario span:first-of-type{display:none}
 }
@@ -680,4 +677,65 @@ header h1 small{display:block;font-size:11.5px;letter-spacing:0;font-weight:500;
   #playback{padding-block:5px}
   #why{font-size:13px}
   #sequence i{margin-bottom:0}
+}
+
+/* Fig. 10. The next undo record and the transaction's log tail are independent. */
+#ram{grid-template-columns:36.5% 24% minmax(0,1fr)}
+#storage{grid-template-columns:36.5fr 29.5fr}
+.recovery-tables{grid-template-columns:63% 37%}
+.tt-line{grid-template-columns:14% 21% 27% 38%}
+.tt-line .last,.tt-line>span:nth-child(3){text-align:right}
+.tt-line .undo-nxt{color:#69429f}
+.tt-line .status:before{display:none}
+.tt-line .P{color:var(--amber)}
+#live-tt .caption,#live-tt .tt-line{padding-inline:clamp(10px,1vw,16px)}
+#see-merge{background:#e7f0ff;color:#254f98;font:650 12px Space;padding:3px 7px;border:1px solid #c3d6f5;border-radius:6px;height:25px;margin-left:auto}
+#see-merge:hover{background:#d5e6ff}
+.kind.commit{color:var(--mint);font-size:calc(var(--sz) - 2px)}
+#volatile-log .commit,.expanded-logs .memory .commit,.kind.ROLLBACK{color:var(--amber)}
+.kind.ROLLBACK,.kind.PREPARE{font-size:calc(var(--sz) - 2px)}
+.checkpoint-tables{grid-template-columns:1fr}
+.saved-row,.saved-head{grid-template-columns:14% 18% 1fr 1.3fr 14px}
+.saved-row span:nth-child(3),.saved-head span:nth-child(3){text-align:right}
+.saved-row span:nth-child(4),.saved-head span:nth-child(4){text-align:right;color:#69429f}
+#workload.merging .band{background:#f1f5fb}
+#workload.merging #ops-count{margin-left:auto;color:var(--blue)}
+#workload.merging #schedule svg:last-child{margin-left:0}
+#merge-view{display:flex;flex-direction:column;padding:4px 0;flex:1}
+.merge-header,.merge-row{display:grid;grid-template-columns:34% repeat(3,22%);align-items:center;gap:0;padding:0 var(--cell);text-align:center;border:0;border-radius:0;font:500 var(--sz) Mono,sans-serif}
+.merge-header{height:var(--head);font:650 12px Space,sans-serif;background:#f6f8fa;color:var(--muted)}
+.merge-row{flex:1;border-top:1px solid var(--rule);width:100%;min-height:22px}
+.merge-header span:first-child,.merge-row span:first-child{text-align:left}
+.merge-row span:first-child{font:650 14px Space,sans-serif}
+.merge-header span:nth-child(2),.merge-row.from-scan .chosen{color:var(--mint)}
+.merge-header span:nth-child(3),.merge-row.from-saved .chosen{color:var(--blue)}
+.from-scan b{background:#def6f0;color:#066454}
+.from-saved b{background:#e6eeff;color:#294e9b}
+.merge-row b{justify-self:center;min-width:38px;padding:1px 7px;border-radius:5px;font-weight:500}
+.merge-row .absent{color:#94a2b3}
+.merge-row .unused{text-decoration:line-through;color:#778698}
+@media(min-width:992px) and (max-width:1220px){
+  .recovery-tables{grid-template-columns:62.5% 37.5%}
+  #live-tt .caption,#live-dpt .caption{gap:4px;padding-inline:9px}
+  #live-tt .caption h3 button,#live-dpt .caption h3 button{font-size:13px}
+  #see-merge{font-size:11px;padding-inline:4px;height:23px}
+  .col-head.tt-line{font-size:11px}
+  .kind.commit,.kind.ROLLBACK{font-size:10.5px}
+  .kind.BEGIN_CKPT{font-size:11px}
+}
+@media(max-width:991px){
+  #merge-view{min-height:265px}
+  #live-tt .caption,#live-tt .tt-line{padding-inline:var(--cell)}
+}
+@media(max-width:690px){
+  .recovery-tables{display:block}
+  #live-dpt{border-top:1px solid var(--rim)}
+  #board:has(#workload.merging){grid-template-areas:'ram' 'schedule' 'tables' 'buffer' 'disk' 'wal' 'pool' 'pages'}
+  #workload.merging .band{border-radius:10px 10px 0 0}
+  #workload.merging{margin-bottom:var(--gap)}
+}
+@media(max-width:420px){
+  .kind.commit,.kind.ROLLBACK{font-size:10px;letter-spacing:-.04em}
+  #directory #tt-panel th,#directory #tt-panel td{padding-inline:3px}
+  #directory #tt-panel th{font-size:11px}
 }

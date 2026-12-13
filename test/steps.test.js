@@ -54,7 +54,7 @@ test('A scan, replay, skip and reversal each display the concrete decision',()=>
   assert.deepEqual(cuesFor('scan'),['T2 UPDATE','lastLSN 40','recLSN 40'])
   assert.deepEqual(cuesFor('apply'),['T1 UPDATE','0 < 10','100 → 150'])
   assert.deepEqual(cuesFor('skip'),['T2 UPDATE','20 ≥ 20','Keep 260'])
-  assert.deepEqual(cuesFor('revert'),['T2 · C','340 → 300','CLR 220'])
+  assert.deepEqual(cuesFor('revert'),['T2 · C','340 → 300','CLR 200'])
 })
 test('Manual branches show the actual durable boundary for a full or partial flush',()=>{
   const before=simulate(setup())[0]
@@ -70,8 +70,19 @@ test('The two tables flow into the buffered END record before that record reache
   const frames=writeFrames(setup())
   const i=frames.findIndex(f=>f.op==='checkpoint')
   const staged=describe(frames[i-1],frames[i-2])
-  assert.deepEqual(staged.map(c=>c.value),['2 rows','3 rows','LSN 50'])
-  assert.deepEqual(staged[2].copies,['TT','DPT'])
+  assert.deepEqual(staged.map(c=>c.value),['lastLSN 40','recLSN 40','lastLSN 20'])
+  const capture=frames.find(f=>f.op==='capture')
+  assert.deepEqual(capture.captured.dpt,{A:10,B:20})
+  assert.equal(capture.captured.tt[2].last,20)
   assert.match(staged[2].target,/#volatile-log .*50/)
   assert.match(describe(frames[i],frames[i-1])[1].target,/#wal .*50/)
+})
+
+test('A requested page C flush still leaves the early snapshot visible while END_CKPT is staged',()=>{
+  const writes=writeFrames(setup(0,8,{C:40},2))
+  verify(writes)
+  const staged=writes.find(f=>f.op==='buffer'&&f.lsn===50)
+  assert.equal(staged.dpt.C,40)
+  assert.equal(staged.buffer.at(-1).dpt.C,undefined)
+  assert.equal(writes.at(-1).disk.C.lsn,40)
 })
