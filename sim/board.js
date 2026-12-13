@@ -45,7 +45,7 @@ function record(f,r,ram){
     (end?', transaction table with '+nt+' entries and dirty page table with '+nd+' entries':', previous LSN '+(r.prev||'none'))+(ram?', in memory':', saved on disk')
   const payload=end?
     '<span class="checkpoint-data"><span>TT · '+nt+'</span><span>DPT · '+nd+'</span><i aria-hidden="true">›</i></span>':
-    '<span>'+(r.page||'—')+'</span><span>'+change+'</span><span>'+(r.prev||'—')+'</span>'
+    '<span>'+(r.page||'—')+'</span><span>'+change+'</span><span class="prev-lsn">'+(r.prev||'—')+'</span>'
   return row((ram?'buffered-':'lsn-')+r.lsn,style,label,
     '<b>'+r.lsn+'</b><span>'+tx(r.tx)+'</span><span class="kind '+r.type+(r.commit?' commit':'')+'">'+recordName(r)+'</span>'+payload,r)
 }

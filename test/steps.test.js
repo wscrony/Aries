@@ -51,10 +51,25 @@ test('A scan, replay, skip and reversal each display the concrete decision',()=>
     const n=trace.findIndex(f=>f.op===op)
     return describe(trace[n],trace[n-1]).map(c=>c.value)
   }
-  assert.deepEqual(cuesFor('scan'),['T2 UPDATE','lastLSN 40','recLSN 40'])
+  assert.deepEqual(cuesFor('register'),['prevLSN 20','20'])
+  assert.deepEqual(cuesFor('scan'),['LSN 40','20 → 40'])
+  assert.deepEqual(cuesFor('dirty'),['LSN 40','recLSN 40'])
   assert.deepEqual(cuesFor('apply'),['T1 UPDATE','0 < 10','100 → 150'])
   assert.deepEqual(cuesFor('skip'),['T2 UPDATE','20 ≥ 20','Keep 260'])
   assert.deepEqual(cuesFor('revert'),['T2 · C','340 → 300','CLR 200'])
+})
+test('The animation reads prevLSN, then LSN from the same WAL row before setting recLSN',()=>{
+  const trace=simulate(setup())
+  const cues=trace.flatMap((f,i)=>f.phase===2&&f.lsn===40?[describe(f,trace[i-1])]:[])
+  assert.deepEqual(cues.map(([source])=>source.target),[
+    '#wal [data-record="40"] .prev-lsn',
+    '#wal [data-record="40"] > b',
+    '#wal [data-record="40"] > b'
+  ])
+  assert.deepEqual(cues.map(([,dest])=>dest.carry),['20','40','LSN 40'])
+  assert.match(cues[0][1].target,/undo-nxt/)
+  assert.equal(cues[0][1].target,cues[1][1].target)
+  assert.match(cues[2][1].target,/live-dirty/)
 })
 test('Manual branches show the actual durable boundary for a full or partial flush',()=>{
   const before=simulate(setup())[0]

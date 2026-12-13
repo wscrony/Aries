@@ -1,7 +1,60 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {analyzeRecord,finishAnalysis} from '../sim/analysis.js'
-import {simulate,setup,crashAgain} from '../sim/engine.js'
+import {simulate,setup,crashAgain,records} from '../sim/engine.js'
+
+test('Figure 10 exposes three separate snapshots of LSN 40 before merging at 50',()=>{
+  const trace=simulate(setup())
+  const analysis=trace.filter(f=>f.phase===2)
+  const [master,insert,update,dirty,merge]=analysis
+  assert.deepEqual(analysis.slice(0,5).map(f=>[f.op,f.lsn]),[
+    ['master',30],['register',40],['scan',40],['dirty',40],['checkpoint',50]
+  ])
+  assert.deepEqual(master.tt,{})
+  const record=master.log.find(r=>r.lsn===40)
+  assert.equal(record.prev,20)
+  assert.ok(record.prev<master.lsn)
+  assert.deepEqual(insert.tt,{2:{state:'U',last:40,undoNxtLSN:20}})
+  assert.deepEqual(insert.dpt,{})
+  assert.deepEqual(update.tt,{2:{state:'U',last:40,undoNxtLSN:40}})
+  assert.deepEqual(update.dpt,{})
+  assert.deepEqual(dirty.tt,update.tt)
+  assert.deepEqual(dirty.dpt,{C:40})
+  assert.deepEqual(merge.tt[2],update.tt[2])
+  assert.equal(merge.dpt.C,40)
+  for(const f of [insert,update,dirty]){
+    assert.deepEqual(f.log,master.log)
+    assert.deepEqual(f.disk,master.disk)
+    assert.deepEqual(f.memory,{})
+    assert.deepEqual(f.work,{})
+  }
+})
+
+test('Registration can read prevLSN directly without the prior log or a checkpoint',()=>{
+  const update=records().find(r=>r.lsn===40)
+  for(const r of [update,{...update,lsn:180,prev:65}]){
+    const tt={},dpt={},observed=[]
+    const {lsn,prev}=r
+    analyzeRecord(tt,dpt,r,op=>observed.push([op,tt[2].last,tt[2].undoNxtLSN,dpt.C]))
+    assert.deepEqual(observed,[
+      ['register',lsn,prev,undefined],
+      ['scan',lsn,lsn,undefined],
+      ['dirty',lsn,lsn,lsn]
+    ])
+    assert.equal(r.prev,prev)
+  }
+})
+
+test('Analysis only inserts missing entries and honors non-redoable records',()=>{
+  const tt={},dpt={},steps=[]
+  const scan=r=>analyzeRecord(tt,dpt,r,op=>steps.push([r.lsn,op]))
+  scan({type:'UPDATE',tx:1,page:'A',lsn:10,prev:0})
+  scan({type:'UPDATE',tx:1,page:'A',lsn:20,prev:10})
+  scan({type:'CLR',tx:1,page:'A',lsn:30,prev:20,undoNxtLSN:10})
+  scan({type:'UPDATE',tx:1,page:'B',lsn:40,prev:30,redoable:false})
+  assert.deepEqual(steps,[[10,'register'],[10,'scan'],[10,'dirty'],[20,'scan'],[30,'scan'],[40,'scan']])
+  assert.deepEqual(dpt,{A:10})
+})
 
 test('Fig. 10 keeps an existing TT row regardless of LSN comparison and copies saved page recLSNs',()=>{
   const tt={1:{state:'P',last:40,undoNxtLSN:20}},dpt={A:20,C:40}

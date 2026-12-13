@@ -44,16 +44,20 @@ const pageMap=fn=>Object.fromEntries(pages.map(p=>[p,fn(p)]))
 export const pageVersion=(log,p,lsn)=>({value:lsn?log.find(r=>r.lsn===lsn&&r.page===p).after:base[p],lsn})
 export const latest=(log,p)=>[...log].reverse().find(r=>r.page===p)?.lsn||0
 export function records(index=0){
-  const current={...base},tail={},log=[],tt={},dpt={}
-  let captured
+  const current={...base},log=[],tt={},dpt={}
+  let begin,captured
   for(const [tx,op,value] of scenarios[index].rows){
     const type=pages.includes(op)?'UPDATE':op==='COMMIT'?'END':op
-    const r={lsn:(log.length+1)*10,tx,type,prev:tx?tail[tx]||0:0}
+    // Save the transaction's prior tail in the WAL before advancing lastLSN.
+    const r={lsn:(log.length+1)*10,tx,type,prev:tt[tx]?.last??0}
     if(type==='UPDATE')Object.assign(r,{page:op,after:value})
     // The schedule calls the action Commit. Its WAL record is END (§5.3).
     if(op==='COMMIT')r.commit=true
-    if(type==='BEGIN_CKPT')captured=scenarios[index].captureAtBegin?clone({tt,dpt}):null
-    if(type==='END_CKPT')Object.assign(r,{begin:tail[0],early:!!captured,...(captured||clone({tt,dpt}))})
+    if(type==='BEGIN_CKPT'){
+      begin=r.lsn
+      captured=scenarios[index].captureAtBegin?clone({tt,dpt}):null
+    }
+    if(type==='END_CKPT')Object.assign(r,{begin,early:!!captured,...(captured||clone({tt,dpt}))})
     if(type==='CLR'){
       const undo=log.find(a=>a.lsn===value)
       Object.assign(r,{page:undo.page,after:undo.before,undoNxtLSN:undo.prev,undo:value})
@@ -65,7 +69,6 @@ export function records(index=0){
       if(scenarios[index].beforeCheckpoint?.[r.page]===r.lsn)delete dpt[r.page]
     }
     track(tt,r)
-    tail[tx]=r.lsn
     log.push(r)
   }
   return log
@@ -299,7 +302,29 @@ export function simulate(config){
   }
   for(const r of log.slice(cp?log.indexOf(cp)+1:0)){
     const {tx,type,lsn,page}=r
-    const merge=analyzeRecord(tt,dpt,r)
+    const tag={lsn,tx,page}
+    const merge=analyzeRecord(tt,dpt,r,(op,previousUndo)=>{
+      const pointer=tt[tx].undoNxtLSN
+      const detail='Figure 10   ·   LSN '+lsn
+      if(op==='register'){
+        add(op,'Register T'+tx+' at LSN '+lsn,
+          r.prev?'WAL record '+lsn+' stores T'+tx+'’s previous LSN in prevLSN. Copy '+r.prev+' into UndoNxtLSN without reading record '+r.prev+'.':
+            'This is T'+tx+'’s first log record. Set state to U and lastLSN to '+lsn+'. With no prevLSN, initialize UndoNxtLSN to 0.',
+          detail,{...tag,action:'Register T'+tx})
+      }else if(op==='scan'){
+        const change=previousUndo===pointer?'stays at '+pointer:previousUndo+' → '+pointer
+        const why=type==='CLR'?'CLR '+lsn+' already reversed an update. Copy its UndoNxtLSN to skip that work.':
+          r.undoable===false?'This update cannot be undone. Keep the previous undo pointer.':
+          'The update to '+page+' at LSN '+lsn+' can be undone. Point to this update first.'+(r.prev?' Its prevLSN stays '+r.prev+'.':'')
+        const existing=dpt[page]!==undefined?' Keep '+page+'’s recLSN at '+dpt[page]+'.':''
+        add(op,'T'+tx+' · UndoNxtLSN '+change,why+existing,
+          detail,{...tag,action:'Update T'+tx,previousUndo})
+      }else if(op==='dirty'){
+        add(op,'Add '+page+' to the dirty page table',
+          'This is the first redoable change to '+page+' found by the scan. Set recLSN to '+lsn+'. Redo will check the disk page later.',
+          detail,{...tag,action:'Add '+page+' to DPT'})
+      }
+    })
     if(type==='BEGIN_CKPT'){
       if(!cp)add('scan','A checkpoint started at '+lsn,
         'The master record still has no checkpoint pointer. Keep scanning the full log so earlier updates are included.',
@@ -322,15 +347,7 @@ export function simulate(config){
       add('scan','Forget returned file pages','Remove pages of the returned file from the dirty page table.',r.pages.join(', '),{lsn})
       continue
     }
-    const tag={lsn,tx,page}
-    if(page){
-      const pointer=tt[tx].undoNxtLSN
-      const isCLR=type==='CLR'
-      add('scan',isCLR?'Follow the undo pointer in CLR '+lsn:'Trace T'+tx+'’s update to page '+page,
-        isCLR?'The CLR already reversed an update. Set lastLSN to '+lsn+' and copy its UndoNxtLSN of '+pointer+' to skip that work.':
-          'T'+tx+' wrote '+page+' at '+lsn+'. Set both lastLSN and UndoNxtLSN to '+lsn+'. '+(dpt[page]===lsn?'Add the page to the dirty page table.':'Keep its existing recLSN.'),
-        'Analysis reads the WAL. No data pages move yet.',tag)
-    }else if(type==='PREPARE'){
+    if(type==='PREPARE'){
       add('scan','T'+tx+' is prepared','Set the state to P. A prepared transaction awaits a decision and cannot be undone as a loser.',
         'Keep UndoNxtLSN at '+tt[tx].undoNxtLSN+'.',tag)
     }else if(type==='ROLLBACK'){
@@ -504,6 +521,7 @@ export function writeFrames(config){
     const commit=r.commit
     const during=p&&cp&&lsn>cp.begin&&lsn<cp.lsn
     add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
+      during&&cp.early&&r.prev?'The checkpoint copies are frozen. T'+tx+' writes '+p+', copying its old lastLSN '+r.prev+' into record '+lsn+' as prevLSN. Its lastLSN then advances to '+lsn+'.':
       during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. '+(cp.early?'The table copies are already frozen. Only the scan will see this update.':'The checkpoint will capture this change.'):
       p?'The value changes from '+r.before+' to '+after+'. Keep LSN '+lsn+' in memory until a log flush. The page must wait for this record before it can reach disk.':
       type==='BEGIN_CKPT'?'The checkpoint begins at LSN '+lsn+'. Transactions can keep working while the recovery tables are captured.':

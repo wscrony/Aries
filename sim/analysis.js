@@ -1,10 +1,14 @@
 // Mohan et al., ACM TODS 17(1), Fig. 10. U = unprepared, P = prepared.
 // UndoNxtLSN is the next record to visit. last is the transaction's log tail.
+function initialEntry(r){
+  return {state:'U',last:r.lsn,undoNxtLSN:r.prev??0}
+}
+
 export function track(tt,r){
   const id=r.tx
   if(!id)return
   if(r.type==='END'){delete tt[id];return}
-  const t=tt[id]??={state:'U',last:r.lsn,undoNxtLSN:r.prev||0}
+  const t=tt[id]??=initialEntry(r)
   t.last=r.lsn
   switch(r.type){
     case 'UPDATE':if(r.undoable!==false)t.undoNxtLSN=r.lsn;break
@@ -15,7 +19,7 @@ export function track(tt,r){
   }
 }
 
-export function analyzeRecord(tt,dpt,r){
+export function analyzeRecord(tt,dpt,r,onStep){
   if(r.type==='BEGIN_CKPT')return
   if(r.type==='END_CKPT'){
     // Preserve both inputs for the on-screen explanation. Retain an existing
@@ -30,8 +34,21 @@ export function analyzeRecord(tt,dpt,r){
     for(const page of r.pages)delete dpt[page]
     return
   }
+  // Figure 10 inserts a missing transaction before dispatching on type.
+  // Let the simulator snapshot each mutation before the next one runs.
+  if(r.tx && !tt[r.tx]){
+    tt[r.tx]=initialEntry(r)
+    onStep?.('register')
+  }
+  const previousUndo=tt[r.tx]?.undoNxtLSN
   track(tt,r)
-  if((r.type==='UPDATE'||r.type==='CLR')&&r.redoable!==false)dpt[r.page]??=r.lsn
+  if(r.type==='UPDATE'||r.type==='CLR'){
+    onStep?.('scan',previousUndo)
+    if(r.redoable!==false && dpt[r.page]===undefined){
+      dpt[r.page]=r.lsn
+      onStep?.('dirty')
+    }
+  }
 }
 
 export function finishAnalysis(tt,dpt,writeEnd){

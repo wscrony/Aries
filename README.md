@@ -54,7 +54,21 @@ Select **END_CKPT at 50** in the WAL to inspect its two TT entries and two DPT e
 
 ### Restart analysis, Figure 10
 
-Analysis starts with empty tables and reads the master record. It visits BEGIN_CKPT at 30 and scans forward once. At 40, it finds T2 and C. At 50, it merges the saved rows into the scan. **See merge →** jumps to this exact step. Select a row to see why its value wins.
+Select **Analysis** in Basic recovery. Analysis starts with empty tables, reads the master record and opens the log at BEGIN_CKPT 30. Press **→** three times to [watch the three steps at LSN 40](lsn-40.mp4). You can also select the numbered actions below the explanation or open the WAL row for LSN 40 and choose a step.
+
+**How can a scan starting at 30 know about 20?** Before the crash, T2 wrote B at 20. The system checkpoint at 30 left T2’s lastLSN at 20. When T2 wrote C at 40, it copied that old lastLSN into record 40’s prevLSN field. Analysis reads the number directly from record 40. It can initialize the pointer without scanning back to 20 or reading the checkpoint tables at 50.
+
+| Step at LSN 40 | Field read in record 40 | T2 lastLSN | T2 UndoNxtLSN | DPT |
+| --- | --- | --- | --- | --- |
+| [1 · Register T2](analysis-register.png) | prevLSN = 20 | 40 | **20** (initial value) | Empty |
+| [2 · Update T2](analysis-update.png) | An undoable UPDATE at LSN 40 | 40 | **40** | Empty |
+| [3 · Add C to DPT](analysis-dirty.png) | A redoable update to C at LSN 40 | 40 | 40 | **C · 40** |
+
+All three steps use one WAL record. The stored prevLSN stays at 20. Analysis updates the in-memory UndoNxtLSN to 40 because undoing T2 must start with its change to C. It skips the insertion step for a transaction or dirty page already in the corresponding table.
+
+### Merge at END_CKPT 50
+
+At 50, Analysis merges the saved rows into the scan. **See merge →** jumps to this step. Select a row to see why its value wins.
 
 | Entry | Scan before 50 | Saved at 50 | Result |
 | --- | --- | --- | --- |
@@ -86,7 +100,7 @@ The teal **Memory** area contains the volatile log buffer, cached pages, transac
 
 The two log tables share the same columns. Read the log sequence number (LSN), transaction, operation, page, change and previous LSN from left to right. Hover over a row or focus it with Tab to highlight related entries. Select a record to inspect its links. The **WAL file** title and expand icon open [both full logs](log-comparison.png), including records generated after restart. For END_CKPT, the two table badges replace the usual page, change and prevLSN fields.
 
-Phones show both log tables first. Tap **Explain** above the playback controls for the current step.
+Phones show the recovery tables near the top during Analysis. Tap **Explain** above the playback controls for the current step.
 
 ## Start with one question
 
@@ -139,6 +153,7 @@ Try [Checkpoint](index.html#checkpoint) for a second example with three transact
 | --- | --- |
 | Space, Play or Pause | Start, pause or resume playback |
 | Replay step or R | Repeat the current explanation without advancing |
+| Analysis → Next step × 3 | Follow the two transaction pointers and the dirty page entry at LSN 40 |
 | See merge → | Jump to the checkpoint comparison during Analysis |
 | END_CKPT | Inspect the transaction table and dirty page table saved in this log record |
 | Master record → Watch checkpoint | Follow the creation and publication of the checkpoint |

@@ -86,14 +86,21 @@ export function describe(f,previous){
         cue('TT · keep scan',added.length?'Add '+names(added):'Keep rows',tt,added.length?names(added):''),
         cue('DPT · use saved',list(Object.keys(saved.dpt)),dpt,list(Object.keys(saved.dpt)))]
     }
+    case 'register':
+      return [cue('Read '+lsn(n),r.prev?'prevLSN '+r.prev:'No prevLSN',wal(n)+' .prev-lsn'),
+        cue('T'+id+' · UndoNxtLSN',live[id].undoNxtLSN,tx(id)+' .undo-nxt',String(live[id].undoNxtLSN))]
+    case 'dirty':
+      return [cue('Redoable '+r.type,lsn(n),wal(n)+' > b'),
+        cue('Page '+p,'recLSN '+pages[p],dirty(p),lsn(n))]
     case 'scan': {
       if(!id)return [fromLog(),cue('Keep scanning','Next record',file)]
       if(!p)return [fromLog(),cue('T'+id,r.commit?'Committed':r.type==='END'?'Closed':r.type==='PREPARE'?'Prepared':'Rollback',
         live[id]?tx(id):tt,lsn(n))]
-      if(r.type==='CLR')return [fromLog(),cue('UndoNxtLSN',r.undoNxtLSN,tx(id)+' .undo-nxt',String(r.undoNxtLSN)),
-        cue('Page '+p,'recLSN '+pages[p],dirty(p))]
-      return [fromLog(),cue('Track T'+id,'lastLSN '+live[id].last,tx(id),lsn(n)),
-        cue('Page '+p,'recLSN '+pages[p],dirty(p),pages[p]===n?lsn(n):'')]
+      const next=live[id].undoNxtLSN
+      const changed=next!==f.previousUndo
+      const source=r.type==='CLR'?'CLR '+n:r.undoable===false?'Redo only':'Undoable UPDATE'
+      return [cue(source,r.type==='CLR'?'UndoNxtLSN '+next:lsn(n),wal(n)+(r.type==='CLR'?' .kind':' > b')),
+        cue('T'+id+' · UndoNxtLSN',changed?f.previousUndo+' → '+next:'Keep '+next,tx(id)+' .undo-nxt',changed?String(next):'')]
     }
     case 'classify':
       return [cue('Missing END',names(f.closed)||'None',f.closed.length?wal(last):file),classify(),

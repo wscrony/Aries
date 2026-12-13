@@ -157,6 +157,8 @@ footer{background:white;border-top:1px solid var(--edge);padding:clamp(11px,1.7v
 #why{font-size:clamp(14px,1.12vw,17px);color:var(--text);line-height:1.47}
 #why strong{font-weight:650}
 #detail{font-size:clamp(13px,.98vw,15px);color:var(--muted);margin-top:4px;line-height:1.4}
+#detail button{font-size:inherit;height:1.75em;padding:0 .55em;margin-left:.5em;border-radius:5px;border-color:var(--edge)}
+#detail button[aria-current=step]{background:var(--cue-bg);border-color:var(--accent);color:var(--accent)}
 body:is([data-phase="3"],[data-phase="4"],[data-phase="5"]) #detail{color:var(--accent);font-family:Mono,monospace;letter-spacing:-.035em}
 #playback{margin-top:auto;gap:clamp(18px,2vw,36px);padding-block:clamp(10px,1.5vh,18px)}
 #transport{gap:6px}
@@ -523,6 +525,10 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 #board .line>[data-cue]{border-radius:4px;box-shadow:none;color:color-mix(in srgb,white calc(var(--arrived)*100%),var(--ink));background:var(--outline);text-align:center;max-width:calc(100% - 5px)}
 #board .line>[data-cue]:after{left:-18px}
 #board .line>span[data-cue]:last-child{text-align:center}
+#board .tt-line .undo-nxt[data-cue],#board .log-line .prev-lsn[data-cue]{justify-self:end;width:4.5ch;padding-block:2px}
+#board .log-line:has(> b[data-cue]){padding-left:max(21px,var(--cell))}
+#board .log-line > b[data-cue]{max-width:4ch;padding-block:2px}
+.old-value.old-undo{text-align:center;padding-block:2px;color:#69429f}
 #board #live-tx[data-cue]{padding-left:21px}
 .old-value.old-state,.old-value.old-status{font:600 var(--sz)/1.2 Space,sans-serif;color:var(--text);text-align:right}
 .old-value.old-status{color:var(--amber);text-align:left}
@@ -733,6 +739,10 @@ header h1 small{display:block;font-size:11.5px;letter-spacing:0;font-weight:500;
   #board:has(#workload.merging){grid-template-areas:'ram' 'schedule' 'tables' 'buffer' 'disk' 'wal' 'pool' 'pages'}
   #workload.merging .band{border-radius:10px 10px 0 0}
   #workload.merging{margin-bottom:var(--gap)}
+}
+@media(max-width:760px){
+  body[data-phase="2"] #board:not(:has(#workload.merging)){grid-template-areas:'ram' 'tables' 'disk' 'wal' 'buffer' 'pool' 'pages' 'schedule'}
+  #detail:has(button){line-height:2}
 }
 @media(max-width:420px){
   .kind.commit,.kind.ROLLBACK{font-size:10px;letter-spacing:-.04em}

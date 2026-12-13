@@ -153,18 +153,18 @@ export function createMotion(board){
     }
     if(op==='load')reveal(resolved('#frames [data-pg="'+p+'"]'),beat(2))
     if(op==='buffer')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(f.buffer.at(-1).type==='END_CKPT'?2:1))
-    if(op==='scan'||op==='checkpoint'&&f.phase===2){
+    if(f.phase===2&&['register','scan','dirty','checkpoint'].includes(op)){
       for(const [id,t] of Object.entries(f.tt)){
         const row=resolved('#live-tx [data-device="tt-'+id+'"]')
         if(!prev.tt[id])reveal(row,beat(1))
         else{
           changeValue(row.querySelector('.last'),prev.tt[id].last,beat(1))
-          changeValue(row.querySelector('.undo-nxt'),prev.tt[id].undoNxtLSN,beat(1))
+          changeValue(row.querySelector('.undo-nxt'),prev.tt[id].undoNxtLSN,beat(1),'old-undo')
         }
       }
       for(const key of Object.keys(f.dpt)){
         const row=resolved('#live-dirty [data-pg="'+key+'"]')
-        if(!prev.dpt[key])reveal(row,beat(2))
+        if(!prev.dpt[key])reveal(row,beat(op==='dirty'?1:2))
         else if(prev.dpt[key]!==f.dpt[key])changeValue(row.lastElementChild,prev.dpt[key],beat(2))
       }
     }
@@ -209,7 +209,6 @@ export function createMotion(board){
     guide.innerHTML=cues.map((c,i)=>'<li><i>'+(i+1)+'</i><span>'+c.label+'</span><strong>'+c.value+'</strong></li>').join('')
     const targets=cues.map(c=>resolved(c.target))
     disappear(f,clones)
-    changes(f,prev)
     for(const [i,c] of cues.entries()){
       const item=guide.children[i]
       const t=beat(i)
@@ -219,6 +218,8 @@ export function createMotion(board){
       if(c.carry)transfer(targets[c.from],targets[i],c.carry,t)
       c.copies?.forEach((label,source)=>transfer(targets[source],targets[i],label,t-(1-source)*460))
     }
+    // Measure the value after its cue has sized the highlighted cell.
+    changes(f,prev)
   }
   function finish(){
     for(const a of tracks)a.finish()
