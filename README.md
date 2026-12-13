@@ -106,6 +106,8 @@ The rules differ by table. An existing transaction keeps its entire scanned row.
 
 ![The running minimum moves from 40 to 10, then stays at 10](redo-start.png)
 
+[Watch four Redo checks](redo-pace.mp4) from the **Checkpoint** scenario. At 1× speed, the Redo test reveals one condition every 2 seconds on the first page check, then every 1.5 seconds, 1.05 seconds and finally 0.675 seconds from the fourth check on. Compare the values before each **Yes** or **No** appears. Fetching a page and deciding whether to replay the same record count as one check. **Replay step** preserves the pace. A new recovery starts slowly again.
+
 Follow the highlighted number along the WAL. Select any number to inspect the record. Checkpoint and transaction markers have no page to replay. For a page update or CLR, Redo checks the DPT entry and the record's LSN against recLSN before looking at pageLSN. In **Checkpoint**, record 30 is below C’s recLSN of 70, so the panel shows **No page read**.
 
 In **Basic recovery**, Redo finds page B at pageLSN 20 when it examines record 20. It leaves B at 260 and raises the DPT entry from 20 to **21**. The [Figure 11 rule](https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32) sets recLSN to pageLSN + 1. A bound can fall between log records. Select B in the dirty page table to open the disk version’s log record at 20.
@@ -241,6 +243,7 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/steps.js` derives the numbered explanations from the previous and current snapshots.
 - `sim/motion.js` animates the linked records and page values independently of recovery state.
 - `test/clr.test.js` checks both pointer sources, the transaction table updates, and crashes before and after a CLR reaches the WAL.
+- `test/motion.test.js` checks how Redo speeds up, how a restart resets the pace and when page values change.
 - `test/decisions.test.js` checks the running minimum, the Redo scan and skip conditions, and the next Undo choice after crashes.
 - `test/steps.test.js` checks the explanations across scenarios, restarts, checkpoint publication and partial log flushes.
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.

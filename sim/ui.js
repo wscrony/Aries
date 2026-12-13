@@ -207,7 +207,7 @@ function render(){
   $('recrash').hidden=!prior&&f.phase===1
   $('recrash').innerHTML=prior?icon('back')+'Original run':icon('flash',16)+(f.phase===0?'Crash now':'Crash again')
   updatePlay()
-  leadIn=motion.show(f,trace[at-1],at,introduce?phaseIntro(f):'')
+  leadIn=motion.show(trace,at,introduce?phaseIntro(f):'')
   if(!$('decision-view').hidden&&matchMedia('(max-width:760px)').matches){
     const box=$('workload').getBoundingClientRect()
     if(box.top<0||box.bottom>$('explain').getBoundingClientRect().top)
@@ -381,6 +381,7 @@ function guide(){
   <a class="paper" href="https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 10, page 124 ↗</a>
   <h3>2 · Redo</h3><p>Start at the smallest recLSN. Ignore changes outside the dirty page table or before the page’s recLSN. Replay an update or CLR only if pageLSN is lower than the record’s LSN. Include unfinished work.</p>
   <p>Select <b>Redo</b> to watch each candidate enter the running minimum. In Basic recovery, C starts at 40, A lowers the minimum to 10, and B leaves it at 10. The highlighted WAL row shows where scanning starts. Each Redo test uses the values before the decision. Select a comparison row to inspect its source, or press <b>S</b> to view the schedule.</p>
+  <p>The first three page checks give you extra time to compare the values before each Yes or No appears. Later checks run at the usual pace. Use <b>Replay step</b> to repeat a check at the same pace.</p>
   <p>If the page already covers a candidate, raise its recLSN to <b>pageLSN + 1</b>. In Interrupted rollback, disk page A is at 40. Checking record 10 raises the bound to 41, so Redo skips record 40 without checking A again.</p>
   <a class="paper" href="https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 11, page 125 ↗</a>
   <h3>3 · Undo</h3><p>Start with the largest UndoNxtLSN among unprepared transactions. A CLR updates lastLSN to its own LSN and moves UndoNxtLSN back to the next record. Undo unfinished changes in reverse order, writing a compensation log record (CLR) for each reversal. A CLR points to the next record to visit and is never undone.</p>

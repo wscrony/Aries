@@ -9,6 +9,24 @@ function svg(tag,attrs){
 }
 const beat=i=>180+1250*i
 const soft='cubic-bezier(.2,.8,.3,1)'
+const normalGap=675
+const redoGaps=[2000,1500,1050,normalGap]
+
+// Count completed page decisions in this pass, never renders. Fetching a
+// page and testing it share one pace, even after a seek or Replay step.
+export function redoTiming(trace,at){
+  const frame=trace[at]
+  if(frame.phase!==3||!['load','apply','skip'].includes(frame.op))return null
+  let count=0
+  for(let i=at-1;i>=0&&trace[i].phase===3&&count<redoGaps.length-1;i--){
+    if(trace[i].op==='apply'||trace[i].op==='skip')count++
+  }
+  const gap=redoGaps[count],stretch=gap-normalGap
+  // Give the reader time to check the operands before revealing Yes/No.
+  // Keep the page change behind the third row and its verdict.
+  return {gap,verdict:Math.round(gap*360/normalGap),
+    check:beat(1)+2*stretch,action:beat(2)+3*stretch,extra:3*stretch}
+}
 
 // Motion only illustrates the current snapshot. No animation callback changes
 // database state, so seeking or interrupting a step is always safe.
@@ -152,12 +170,12 @@ export function createMotion(board){
   function reveal(el,delay){
     if(el)animate(el,[{opacity:0},{opacity:1}],delay-160,320)
   }
-  function changes(f,prev){
+  function changes(f,prev,action){
     if(!prev||reduced.matches)return
     const p=f.page,was=prev.memory[p],op=f.op
     if(was&&p&&['apply','edit-page','advance-last','revert'].includes(op)){
       const row=resolved('#frames [data-pg="'+p+'"]')
-      const when=beat(op==='revert'?1:op==='edit-page'?0:2)
+      const when=op==='apply'?action:beat(op==='revert'?1:op==='edit-page'?0:2)
       changeValue(row?.children[1],was.value,op==='edit-page'?beat(1):when)
       changeValue(row?.children[2],was.lsn,when)
       changeValue(row?.children[3],was.latch?'X-latch':was.lsn===prev.disk[p].lsn?'Clean':'Dirty',when,'old-state')
@@ -168,7 +186,7 @@ export function createMotion(board){
       changeValue(row.children[2],prev.disk[key].lsn,beat(2))
       changeValue(resolved('#frames [data-pg="'+key+'"] > span:last-child'),'Dirty',beat(2),'old-state')
     }
-    if(op==='load')reveal(resolved('#frames [data-pg="'+p+'"]'),beat(2))
+    if(op==='load')reveal(resolved('#frames [data-pg="'+p+'"]'),action)
     if(op==='edit-page'&&f.firstDirty)reveal(resolved('#live-dirty [data-pg="'+p+'"]'),beat(0))
     if(op==='append-page')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(1))
     if(op==='copy-prev'){
@@ -208,8 +226,8 @@ export function createMotion(board){
     }
     if(f.checkedPage||op==='revert'){
       const row=resolved('#live-dirty [data-pg="'+p+'"]')
-      if(!prev.dpt[p])reveal(row,beat(2))
-      else changeValue(row?.lastElementChild,prev.dpt[p],beat(2))
+      if(!prev.dpt[p])reveal(row,action)
+      else changeValue(row?.lastElementChild,prev.dpt[p],action)
     }
     if(op==='follow'){
       const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
@@ -272,18 +290,18 @@ export function createMotion(board){
   }
   // Reveal the running minimum/maximum one row at a time. Wait for the
   // final comparison before sending the selected LSN to the WAL.
-  function compare(d){
+  function compare(d,timing){
     if(!d?.rows?.length)return 0
     const panel=$('decision-view'),test=d.kind==='test'
     const start=d.next?beat(2)+370:beat(0)
-    const gap=test?675:920
+    const gap=timing?.gap??(test?normalGap:920)
     for(const [i,r] of d.rows.entries()){
       const t=start+gap*i
       const line=panel.querySelector('.decision-rows').children[i]
       reveal(line,t)
       const bar=line.querySelector('i')
       if(bar)animate(bar,[{transform:'scaleX(0)'},{transform:'scaleX(1)'}],t,460,soft)
-      reveal(line.lastElementChild,t+360)
+      reveal(line.lastElementChild,t+(timing?.verdict??360))
       const cell=r.source&&resolved(r.source)
       if(cell&&r.pass!==null){
         const flash=[{backgroundColor:'transparent'},{backgroundColor:'var(--flash)',offset:.2},
@@ -316,9 +334,11 @@ export function createMotion(board){
         {backgroundColor:'var(--cue-bg)'}],time-120,930)
     }
   }
-  function show(f,prev,at,intro){
+  function show(trace,at,intro){
     clear()
     leadIn=0
+    const f=trace[at],prev=trace[at-1]
+    const timing=redoTiming(trace,at)
     const cues=describe(f,prev)
     const decision=decisionFor(f,prev)
     const clones=departing(f,prev,at)
@@ -327,10 +347,12 @@ export function createMotion(board){
     guide.innerHTML=cues.map((c,i)=>'<li><i>'+(i+1)+'</i><span>'+c.label+'</span><strong>'+c.value+'</strong></li>').join('')
     const targets=cues.map(c=>resolved(c.target))
     disappear(f,clones)
-    const extra=compare(decision)
+    const extra=compare(decision,timing)
+    const times=timing?[beat(0),timing.check,timing.action]:
+      [beat(0),beat(1)+(decision?.next?0:extra),beat(2)+(decision?.next?0:extra)]
     for(const [i,c] of cues.entries()){
       const item=guide.children[i]
-      const t=beat(i)+(i&&!decision?.next?extra:0)
+      const t=times[i]
       mark(targets[i],i,t)
       animate(item,[{opacity:.55,transform:'translateY(4px)'},{opacity:1,transform:'translateY(0)'}],t-120,380,soft)
       animate(item.firstElementChild,[{transform:'scale(.9)'},{transform:'scale(1.24)',offset:.45},{transform:'scale(1)'}],t-100,450,soft)
@@ -338,9 +360,9 @@ export function createMotion(board){
       c.copies?.forEach((label,source)=>transfer(targets[source],targets[i],label,t-(1-source)*460))
     }
     // Measure the value after its cue has sized the highlighted cell.
-    changes(f,prev)
+    changes(f,prev,times[2])
     const copies=clrCopies(decision,prev)
-    return leadIn+(reduced.matches?0:extra+copies)
+    return leadIn+(reduced.matches?0:extra+copies+(timing?.extra??0))
   }
   function finish(){
     for(const a of tracks)a.finish()

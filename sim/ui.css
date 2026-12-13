@@ -28,6 +28,7 @@ header{height:clamp(54px,7.2vh,74px);border-bottom:1px solid var(--edge);padding
 .brand{display:flex;align-items:center;gap:10px;font-size:24px;letter-spacing:.015em;font-weight:700}
 .brand svg{width:32px;height:32px}
 header h1{font-size:16px;letter-spacing:-.018em;color:var(--ink);font-weight:650;line-height:1.2;white-space:nowrap;padding-left:18px;border-left:1px solid var(--edge);margin-left:7px}
+header h1 small{display:block;font-size:11.5px;letter-spacing:0;font-weight:500;margin-top:3px;color:var(--muted)}
 header button{color:var(--text)}
 header button svg{color:#506579}
 #scenario{gap:9px;color:var(--ink)}
@@ -306,7 +307,6 @@ dialog.schedule-view{width:min(94vw,620px)}
   header{height:58px;gap:7px}
   .brand{font-size:21px;gap:8px}
   .brand svg{width:29px;height:29px}
-  header h1{display:none}
   header button{font-size:13px;padding:0 10px;height:34px}
   #toolbar{min-height:unset;flex-wrap:wrap;gap:6px;padding-block:10px;justify-content:center}
   #phases{justify-content:space-between;width:100%;margin:0}
@@ -634,8 +634,8 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 #inventor small{display:block;font-size:11px;margin-top:2px;color:var(--muted);font-weight:500}
 .author-photo{display:block;max-width:100%;height:min(320px,40vh);margin:0 auto 18px;border-radius:10px}
 .paper{display:inline-block;color:var(--mint);font-weight:650;text-underline-offset:3px;margin:4px 0 10px}
-.bio{color:var(--blue);text-underline-offset:2px}
-.bio:is(:hover,:focus-visible){color:var(--mint);text-decoration-thickness:2px}
+.developer,.bio{color:var(--blue);text-underline-offset:2px}
+:is(.developer,.bio):is(:hover,:focus-visible){color:var(--mint);text-decoration-thickness:2px}
 .checkpoint-event{color:var(--blue);background:var(--tint,#edf3ff);text-align:center;font-weight:650}
 .operation.checkpoint-event{border-radius:4px;line-height:1.35}
 .Upcoming .checkpoint-event{background:#f1f4f7}
@@ -694,6 +694,9 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 }
 @media(max-width:991px){
   .table-key{display:none}
+  header{position:relative;padding-bottom:15px;height:69px}
+  header h1{display:block;font-size:0;padding:0;border:0;position:absolute;bottom:5px;left:var(--pad);margin:0}
+  header h1 small{font-size:11px}
 }
 @media(max-width:530px){
   .checkpoint-tables{grid-template-columns:1fr}

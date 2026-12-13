@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
 import {setup,simulate,writeFrames,crashAgain,flushBuffer} from '../sim/engine.js'
 import {logDetails,transactionIds,operationCells,mergeTable} from '../sim/board.js'
+
+test('The linked simulator credit stays in the header next to the inventor attribution',()=>{
+  const html=readFileSync(new URL('../sim/index.html',import.meta.url),'utf8')
+  const header=html.slice(html.indexOf('<header>'),html.indexOf('</header>'))
+  assert.match(header,/Developed by <a [^>]*href="https:\/\/wscrony\.github\.io\/"[^>]*>Wook-Shin Han<\/a> &amp; Codex/)
+  assert.match(header,/C\. Mohan<\/a><small>Main inventor of ARIES/)
+})
 
 function entries(frame){
   const html=logDetails(frame)
