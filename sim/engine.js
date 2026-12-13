@@ -382,16 +382,18 @@ export function simulate(config){
     if(dpt[p]===undefined||lsn<dpt[p]){
       add('skip','Skip entry '+lsn+' without reading '+p,
         dpt[p]===undefined?'This page is absent from the dirty page table. The checkpoint already accounts for it.':
-        `This edit predates ${p}’s first possible missing update at ${dpt[p]}. Redo can skip it before reading the disk.`,
+        `This record falls below ${p}’s recLSN of ${dpt[p]}. Redo can skip it without checking the page.`,
         dpt[p]===undefined?'No dirty page entry.':`LSN ${lsn} < recLSN ${dpt[p]}`,tag)
       continue
     }
     fetchPage(pool,p,add,'Compare its pageLSN with LSN '+lsn+' to decide whether Redo needs to replay this change.',tag)
     const old=memory[p]
     if(old.lsn>=lsn){
-      add('skip',`Skip entry ${lsn}. ${p} is up to date.`,
-        `Page ${p} already includes this change. Applying it again could duplicate work or overwrite a newer value.`,
-        `pageLSN ${old.lsn} ≥ record LSN ${lsn}   ·   Skip`,tag)
+      // Figure 11 raises the lower bound, even when no record has that LSN.
+      dpt[p]=old.lsn+1
+      add('skip',`Skip entry ${lsn}. Keep ${p} at ${old.value}.`,
+        `Page ${p} already covers changes through LSN ${old.lsn}. Raise recLSN to ${old.lsn} + 1 = ${dpt[p]}. Redo can skip earlier records for this page without checking it again.`,
+        `Figure 11   ·   pageLSN ${old.lsn} ≥ record LSN ${lsn}`,{...tag,checkedPage:true})
     }else{
       memory[p]={value:after,lsn}
       const why=type==='CLR'?'This is a compensation record. Reapply the earlier cancellation so that it survives the new crash.':
@@ -404,6 +406,8 @@ export function simulate(config){
     }
   }
   phase=4
+  // Figure 9 hands only resident entries to the buffer manager.
+  for(const p of Object.keys(dpt))if(!memory[p])delete dpt[p]
   for(const tx of losers)work[tx]=tt[tx].undoNxtLSN
   add('begin-undo',losers.length?'Work backward through unfinished transactions':'Nothing to undo',
     losers.length?'Read UndoNxtLSN for each unprepared transaction. Start with the largest pointer and follow the log backward.':
@@ -427,10 +431,12 @@ export function simulate(config){
     }else if(r.type==='UPDATE'&&r.undoable!==false){
       fetchPage(pool,p,add,'Undo needs this copy to reverse the unfinished change.',tag)
       const value=memory[p].value
+      const wasClean=memory[p].lsn===disk[p].lsn
       const clr=writeLog(log,tt,tx,'CLR',{page:p,before:value,after:r.before,undoNxtLSN:next,undo:lsn})
       advanceUndo()
       memory[p]={value:r.before,lsn:clr.lsn}
-      dpt[p]??=clr.lsn
+      // A CLR starts a new dirty interval if Redo found a clean copy.
+      if(wasClean||dpt[p]===undefined)dpt[p]=clr.lsn
       add('revert',`Undo T${tx} on ${p} from ${value} to ${r.before}`,
         `Restore the old value and log this reversal as CLR ${clr.lsn}. The page now carries that new LSN. A second crash can replay the reversal safely.`,
         'CLR '+clr.lsn+'   ·   UndoNxtLSN = '+next,{...tag,generated:[clr.lsn]})
@@ -488,7 +494,9 @@ export function writeFrames(config){
     forceLog(pool,lsn,add,'Page '+p+' needs the WAL through '+lsn+'. Write the pending records in order before saving the page.')
     disk[p]=clone(memory[p]);delete dpt[p]
     const r=source.find(row=>row.lsn===lsn)
-    const reason=tt[r.tx]?.state==='U'?
+    const reason=r.type==='CLR'?
+      'Page '+p+' now includes the reversal recorded by CLR '+lsn+'. Restart Undo follows UndoNxtLSN '+r.undoNxtLSN+' and skips the canceled update.':
+      tt[r.tx]?.state==='U'?
       'T'+r.tx+' has not committed. Undo can restore the old value from the durable log if a crash happens now.':
       'The log for this version is durable. The stored page now matches memory.'
     add('flush','Write page '+p+' to disk',reason,
@@ -533,6 +541,10 @@ export function writeFrames(config){
         'Record '+lsn+' keeps prevLSN '+r.prev+'. Set lastLSN and UndoNxtLSN to '+lsn+' and update '+p+' to '+after+'.'+
           (during&&cp.early?' The checkpoint copies stay frozen.':''),
         'LSN '+lsn+' · Write '+p,{lsn,tx,page:p,action:'Advance lastLSN'})
+    }else if(type==='CLR'){
+      add('buffer','T'+tx+' rolls back its change to '+p,
+        'Restore '+p+' to '+after+' and buffer CLR '+lsn+'. It records the reversal of LSN '+r.undo+'. UndoNxtLSN points to '+r.undoNxtLSN+' for the next rollback step.',
+        'CLR '+lsn+'   ·   prevLSN '+r.prev+'   ·   UndoNxtLSN '+r.undoNxtLSN,tag)
     }else add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
       during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. '+(cp.early?'The table copies are already frozen. Only the scan will see this update.':'The checkpoint will capture this change.'):
       p?'The value changes from '+r.before+' to '+after+'. Keep LSN '+lsn+' in memory until a log flush. The page must wait for this record before it can reach disk.':

@@ -89,7 +89,7 @@ const eyeButtons=[...document.querySelectorAll('[data-phase]')]
 const tips={
   log:['Write-ahead log','A durable list of changes in time order. LSN means log sequence number. Each update records the previous value and the new value. The log through a change must reach stable storage before that page can be written to disk.','Choose a row to inspect the previous record in that transaction and jump to a related step.'],
   tt:['Transaction table','U means unprepared. P means prepared and awaiting a decision. A durable END removes the transaction.','lastLSN points to the most recent log record. UndoNxtLSN points to the next record to visit during rollback. A CLR moves this pointer past the update it already undid. Zero means no undo work remains.'],
-  dpt:['Dirty page table','A dirty page has changes in memory that may be missing from disk. recLSN is the earliest change that might need to be replayed for it. The smallest recLSN is where Redo starts.','Analysis rebuilds a conservative list. It may include pages already saved. Redo checks the pageLSN to avoid applying a change twice.']
+  dpt:['Dirty page table','recLSN is a lower bound for changes that might be missing from disk. Redo starts at the smallest recLSN found by Analysis.','The table may include clean pages. When a page already covers a record, Redo raises its recLSN to pageLSN + 1. This number can fall between log records.']
 }
 function presentLog(f){
   const scroll=$('log-scroll'),old=scroll.scrollTop
@@ -346,7 +346,7 @@ function open(title,content,actions='',eyebrow='ARIES'){
 $('mohan').onclick=()=>{
   open('C. Mohan','<img class="author-photo" alt="Portrait of C. Mohan">'+
     '<p><b>C. Mohan is the main inventor of ARIES.</b> He presented the method in the 1992 paper with Don Haderle, Bruce Lindsay, Hamid Pirahesh and Peter Schwarz.</p>'+
-    '<p>This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.</p><p>Developed by Wook-Shin Han &amp; Codex</p>'+
+    '<p>This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.</p><p>'+$('credit').innerHTML+'</p>'+
     '<a class="paper" target="_blank" rel="noopener noreferrer" href="https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging">View the paper at IBM Research ↗</a>',
     button('close','Close'),'Main inventor of ARIES')
   modal.querySelector('.author-photo').src=$('portrait').src
@@ -371,10 +371,18 @@ function guide(){
   <p>U means unprepared. P means prepared. Analysis writes a missing END only when a U transaction has UndoNxtLSN 0. Prepared transactions wait for a decision.</p>
   <a class="paper" href="https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 10, page 124 ↗</a>
   <h3>2 · Redo</h3><p>Start at the smallest recLSN. Ignore changes outside the dirty page table or before the page’s recLSN. Replay an update or CLR only if pageLSN is lower than the record’s LSN. Include unfinished work.</p>
+  <p>If the page already covers a candidate, raise its recLSN to <b>pageLSN + 1</b>. In Interrupted rollback, disk page A is at 40. Checking record 10 raises the bound to 41, so Redo skips record 40 without checking A again.</p>
+  <a class="paper" href="https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 11, page 125 ↗</a>
   <h3>3 · Undo</h3><p>Start with the largest UndoNxtLSN among unprepared transactions. A CLR updates lastLSN to its own LSN and moves UndoNxtLSN back to the next record. Undo unfinished changes in reverse order, writing a compensation log record (CLR) for each reversal. A CLR points to the next record to visit and is never undone.</p>
   <h3>Try an experiment</h3><p>Choose a crash point and saved versions with <b>Experiment</b>. During Undo, select <b>Crash again</b> after a CLR appears. Restart from the surviving log and disk, then use <b>Original run</b> to return.</p>
   <h3>Controls</h3><p>Space plays or pauses. Left and Right move one step. Home and End jump to the first and last steps. Scroll the WAL file or press [ and ] to browse the log. Inspect data opens the full list.</p>
   <h3>Model assumptions</h3><p>Each page holds one value. The log buffer holds up to three records. The log writer flushes a prefix for page writes, commits and scheduled log writes. During recovery, new records are flushed in the same step. Restart records use LSNs from 200 to keep them distinct from lost entries. Basic recovery copies the tables just after BEGIN_CKPT. Other scenarios copy them immediately before END_CKPT. This example omits page allocation, byte offsets, lock management and background writes during recovery.</p>`,button('close','Got it','primary'),'Field guide')
+}
+function pageBound(f,p){
+  const n=f.dpt[p]
+  if(!n)return 'This page is not currently in the dirty page table.'
+  if(n===f.disk[p].lsn+1)return 'The disk page covers changes through LSN '+(n-1)+'. Redo set recLSN to '+n+' (pageLSN + 1). This is a lower bound. There is no log record at '+n+' in this example.'
+  return 'recLSN is '+n+'. Redo considers records for '+p+' at or above this bound and checks pageLSN before replaying them.'
 }
 function inspect(p){
   const f=now(),m=f.memory[p],d=f.disk[p],slot=f.slots.indexOf(p)
@@ -391,8 +399,8 @@ function inspect(p){
   const logRows=[...f.log,...f.buffer].filter(r=>r.page===p).map(r=>button('row-'+r.lsn,(f.buffer.includes(r)?'Buffered ':'')+'LSN '+r.lsn+' · T'+r.tx+' '+r.type+' · '+r.before+' → '+r.after+' '+icon('right',16),'link')).join('')
   const actions=button('close','Close')+(canRead?button('read-'+p,'Read page '+p,'primary'):'')
   open('Page '+p,`<div class="summary">${[['Memory',m],['Disk',d]].map(([label,v])=>`<div class="${label.toLowerCase()}"><b>${label}</b><strong>${v?.value??'—'}</strong><small>${v?'pageLSN '+v.lsn:'Not cached'}</small></div>`).join('')}</div>
-    <p>${desc}</p>${choose}<h3>First possible missing change</h3>
-    <p>${f.dpt[p]?'recLSN is '+f.dpt[p]+'. Check the disk copy before replaying any candidate updates.':'This page is not currently in the dirty page table.'}</p>
+    <p>${desc}</p>${choose}<h3>Redo lower bound</h3>
+    <p>${pageBound(f,p)}</p>
     <h3>Log records for ${p}</h3>${logRows||'<p>No durable edits to this page.</p>'}`,actions,'Page inspector')
 }
 function previousLink(r){
@@ -432,7 +440,7 @@ function revisit(i){
 function showSchedule(){
   const f=now(),ops=f.schedule,ids=transactionIds(ops)
   const columns='grid-template-columns:30px repeat('+Math.max(1,ids.length)+',minmax(0,1fr)) minmax(78px,.9fr)'
-  const head='<div class="op-head" style="'+columns+'"><i>#</i>'+ids.map(id=>txText(id)).join('')+'<span>Record</span></div>'
+  const head='<div class="op-head" style="'+columns+'"><i>#</i>'+(ids.map(txText).join('')||'<span>Operation</span>')+'<span>Record</span></div>'
   const rows=ops.map((r,i)=>{
     const state=operationState(f,i)
     const on=f.event===i||(r.lsn&&r.lsn===f.lsn)
@@ -452,12 +460,14 @@ function showBuffered(lsn){
   const pending=r.commit?'The transaction requested a commit. A crash before this record reaches disk will leave the transaction unfinished.':
     r.type==='END_CKPT'?'These table copies are still in memory. A crash now would discard the checkpoint.':
     r.type==='BEGIN_CKPT'?'The checkpoint has started. The master record will change only after the END record reaches disk.':
+    r.type==='CLR'?'This reversal of LSN '+r.undo+' is still in memory. If the CLR reaches disk, restart can replay it and resume rollback at UndoNxtLSN '+r.undoNxtLSN+'.':
     f.op==='copy-prev'&&f.lsn===lsn?'The log buffer holds the new UPDATE. The next step advances lastLSN and updates page '+r.page+'.':
     r.page?'Page '+r.page+' changed from '+r.before+' to '+r.after+' in memory. Its disk copy cannot advance to this version until LSN '+r.lsn+' is durable.':'This record is still volatile.'
   const index=f.schedule.findIndex(e=>e.lsn===r.lsn)
   open('LSN '+r.lsn+' · '+recordName(r),'<p>'+pending+'</p><div class="pairs"><span>'+(r.tx?'T'+r.tx:'System')+'</span><span>flushedLSN <b>'+(f.log.at(-1)?.lsn||0)+'</b></span></div>'+
     (r.type==='END_CKPT'?snapshotDetails(r)+button('row-'+r.begin,'BEGIN checkpoint · LSN '+r.begin+icon('right',16),'link'):'')+
     previousLink(r)+(r.prev?button('row-'+r.prev,'prevLSN · '+r.prev+icon('right',16),'link'):'')+
+    (r.undoNxtLSN?button('row-'+r.undoNxtLSN,'UndoNxtLSN · '+r.undoNxtLSN+icon('right',16),'link'):'')+
     (index!==-1?button('event-'+index,'Revisit schedule step '+(index+1)+icon('right',16),'link'):''),
     button('close','Close')+(flushPoint(f)?button('flush','Flush log','primary'):''),'Log buffer · Volatile')
 }
@@ -612,7 +622,8 @@ function selectDevice(id){
     if(!source)return
     const tx=kind==='tt',t=source[kind][k],n=tx?t.last:t
     const label=tx?'T'+k:'Page '+k,field=tx?'lastLSN':'recLSN'
-    const state=tx?t.state+' · '+stateName(t)+(t.pending?' · Commit pending':''):'Possibly dirty'
+    const raised=!tx&&!saved&&n===f.disk[k].lsn+1
+    const state=tx?t.state+' · '+stateName(t)+(t.pending?' · Commit pending':''):raised?'Redo lower bound':'Possibly dirty'
     const heading=(tx?'Transaction table':'Dirty page table')+' · '+label
     const where=saved?(cp?'WAL file':'Log buffer')+' · END_CKPT at LSN '+source.lsn:room
     const initializing=tx&&!saved&&f.op==='register'&&+k===f.tx
@@ -620,8 +631,8 @@ function selectDevice(id){
     const message=linking?'Record '+f.lsn+' now holds '+n+' in prevLSN. The transaction table still points to '+n+' until the next step advances lastLSN to '+f.lsn+'.':
       initializing?'This is a temporary pointer. Analysis reads prevLSN from record '+n+' itself and initializes UndoNxtLSN to '+t.undoNxtLSN+' before processing the record type.':
       tx?'The latest record for '+label+(saved?' at capture was ':' is ')+n+'. '+(t.undoNxtLSN?'If rollback is required, visit LSN '+t.undoNxtLSN+' next.':'Zero means that rollback has no more work.'):
-      'The first change that may need replay for '+k+' is at '+n+'. Redo still checks pageLSN before applying it.'
-    const links=row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)+
+      saved?'The checkpoint recorded '+n+' as the lower bound for changes to '+k+'.':pageBound(f,k)
+    const links=raised?row(n-1,'Open disk pageLSN · LSN '+(n-1)):row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)+
       (tx&&t.undoNxtLSN?row(t.undoNxtLSN,'Open UndoNxtLSN · LSN '+t.undoNxtLSN):'')
     const live=f[kind][k],other=cp?.[kind][k]
     const compare=saved?live:other
@@ -692,7 +703,7 @@ function selectDevice(id){
       (values.map(([k,t])=>{
         const n=t.last??t
         const label=id==='tt'?'T'+k+' · '+t.state+' · lastLSN '+n+' · UndoNxtLSN '+t.undoNxtLSN:'Page '+k+' · recLSN '+n
-        return row(n,label+(f.buffer.some(r=>r.lsn===n)?' · buffered':''))
+        return button('item-'+id+'-'+k,label+(f.buffer.some(r=>r.lsn===n)?' · buffered':'')+icon('right',16),'link')
       }).join('')||'<p>'+(f.phase===1?'Lost in the crash. Analysis will rebuild this table.':'No entries.')+'</p>'))
   }
 }

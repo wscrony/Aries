@@ -68,7 +68,7 @@ test('A scan, replay, skip and reversal each display the concrete decision',()=>
   assert.deepEqual(cuesFor('scan'),['LSN 40','20 → 40'])
   assert.deepEqual(cuesFor('dirty'),['LSN 40','recLSN 40'])
   assert.deepEqual(cuesFor('apply'),['T1 UPDATE','0 < 10','100 → 150'])
-  assert.deepEqual(cuesFor('skip'),['T2 UPDATE','20 ≥ 20','Keep 260'])
+  assert.deepEqual(cuesFor('skip'),['T2 UPDATE','20 ≥ 20','20 → 21'])
   assert.deepEqual(cuesFor('revert'),['T2 · C','340 → 300','CLR 200'])
 })
 test('The animation reads prevLSN, then LSN from the same WAL row before setting recLSN',()=>{

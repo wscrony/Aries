@@ -44,6 +44,14 @@ test('Checkpoint rows span transaction columns without adding a fictitious trans
   assert.match(rows[1],/span 2.*End checkpoint/)
 })
 
+test('A crash at BEGIN_CKPT can have a system operation before any transaction',()=>{
+  const {schedule}=setup(4,1)
+  const ids=transactionIds(schedule)
+  assert.deepEqual(ids,[])
+  assert.equal(schedule.length,1)
+  assert.match(operationCells(ids,schedule[0],'operation'),/span 1.*Begin checkpoint/)
+})
+
 test('END_CKPT carries both table counts from the log buffer into the WAL and through a crash',()=>{
   for(const [index,n,txs,pages] of [[0,50,2,2],[1,80,1,2]]){
     const config=setup(index)

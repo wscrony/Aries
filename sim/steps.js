@@ -151,13 +151,13 @@ export function describe(f,previous){
     }
     case 'apply':
     case 'skip': {
+      if(f.checkedPage)return [fromLog(),cue('pageLSN vs LSN',f.memory[p].lsn+' ≥ '+n,memory(p)),
+        cue(p+' · recLSN',previous.dpt[p]+' → '+pages[p],dirty(p),String(pages[p]),1)]
       if(!pages[p]||n<pages[p])return [fromLog(),cue('Page '+p,pages[p]?'recLSN '+pages[p]:'Not dirty',pages[p]?dirty(p):dpt),
         cue('Skip','No page read',pool)]
       const was=previous.memory[p]
-      const apply=op==='apply'
-      return [fromLog(),cue('pageLSN vs LSN',was.lsn+(apply?' < ':' ≥ ')+n,memory(p)),
-        cue(apply?'Replay '+p:'Skip '+p,apply?was.value+' → '+f.memory[p].value:'Keep '+was.value,memory(p)+' b',
-          apply?p+' = '+f.memory[p].value:'')]
+      return [fromLog(),cue('pageLSN vs LSN',was.lsn+' < '+n,memory(p)),
+        cue('Replay '+p,was.value+' → '+f.memory[p].value,memory(p)+' b',p+' = '+f.memory[p].value)]
     }
     case 'begin-undo':
       if(!queue.length)return [classify(),cue('Undo','No work',work)]

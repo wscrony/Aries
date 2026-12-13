@@ -2,7 +2,7 @@
 
 This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.
 
-**Developed by Wook-Shin Han & Codex**
+**Developed by [Wook-Shin Han](https://wscrony.github.io/) & Codex**
 
 Open **Basic recovery** and select **See merge →** beside the transaction table. The log says T2 updated C at LSN 40. The checkpoint still has T2 at 20 and no entry for C. Which values should survive restart analysis?
 
@@ -99,6 +99,12 @@ Replacing both tables with the snapshot would omit C from Redo and start T2’s 
 
 The rules differ by table. An existing transaction keeps its entire scanned row. A saved page supplies its recLSN even if the scan already has that page. Entries found only by the scan survive. Select [Dirty twice](index.html#twice) and **See merge →** for [the page case](dirty-twice.png). A write at 20, a page flush, then another write at 30 leave the scan at 20 and the checkpoint at 30. The merged recLSN is 30, so Redo begins at 30.
 
+### Redo and the recLSN lower bound
+
+In **Basic recovery**, Redo finds page B at pageLSN 20 when it examines record 20. It leaves B at 260 and raises the DPT entry from 20 to **21**. The [Figure 11 rule](https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32) sets recLSN to pageLSN + 1. A bound can fall between log records. Select B in the dirty page table to open the disk version’s log record at 20.
+
+In **Interrupted rollback**, A is already at 40 when Redo examines 10. Raising recLSN to 41 lets Redo skip record 40 without another page check. For C, the bound rises from 50 to 51. CLR 70 still passes that test and restores C to 300. If Undo later changes a clean page, its new CLR starts a fresh dirty interval.
+
 ### Follow UndoNxtLSN
 
 The transaction table shows the transaction’s state, lastLSN and UndoNxtLSN. Select a transaction to follow either pointer. U means unprepared. P means prepared and awaiting a decision. The schedule calls the commit operation **Commit**. Its log record is **END · commit**. An END removes the transaction. Analysis writes a missing END only for a U transaction whose UndoNxtLSN is zero.
@@ -158,7 +164,7 @@ Mint badges on disk indicate pages with a cached copy. Gray badges indicate disk
 
 ## Follow the recovery tables
 
-Select a transaction or dirty page to see lastLSN, UndoNxtLSN or recLSN and open the corresponding record. The log follows the current operation. Use the arrows to browse a long log. During Undo, select a ToUndo number to find its transaction and position in the queue.
+Select a transaction or dirty page to see lastLSN, UndoNxtLSN or recLSN and inspect the record that supplied it. The log follows the current operation. Use the arrows to browse a long log. During Undo, select a ToUndo number to find its transaction and position in the queue.
 
 Try [Checkpoint](index.html#checkpoint) for a second example with three transactions. It points to BEGIN_CKPT at 60. T2 then changes C at 70. END_CKPT at 80 saves both tables. The buttons next to END_CKPT in the disk header show entries saved in this log record. Select the saved T2 entry to see lastLSN 70. The durable commit at 100 has already removed T2 from the live table. For a prepared transaction, use **Experiment** to crash at PREPARE 40. Use **Watch writes** to see the pointer change only after the checkpoint is durable.
 
@@ -195,7 +201,7 @@ In **Interrupted rollback**, follow T2's CLR at LSN 70. Redo can repeat that rev
 
 ## Model and source
 
-Each of the six preallocated pages holds one integer. The examples use exclusive writes. During normal execution, the log buffer holds up to three records. A flush saves a batch in order. A dirty page eviction forces the log through that page's pageLSN before the write. A crash discards any records still buffered. Recovery records start at LSN 200 to keep them distinct from discarded entries in the replay. During recovery the simulator flushes each new record within the same step. Basic recovery captures both tables just after BEGIN_CKPT. The other checkpoint examples capture them just before END_CKPT. The analysis routine models a returned file by its page list. The simulator demonstrates the prepared state without simulating a distributed commit coordinator. The model leaves out page allocation, physical byte offsets, lock management and background writes during recovery. Flushing all repaired pages is optional after ARIES recovery.
+Each of the six preallocated pages holds one integer. The examples use exclusive writes. During normal execution, the log buffer holds up to three records. A flush saves a batch in order. A dirty page eviction forces the log through that page's pageLSN before the write. A crash discards any records still buffered. Recovery records start at LSN 200 to keep them distinct from discarded entries in the replay. During recovery the simulator flushes each new record within the same step. Basic recovery captures both tables just after BEGIN_CKPT. The other checkpoint examples capture them just before END_CKPT. The analysis routine models a returned file by its page list. The simulator demonstrates the prepared state without simulating a distributed commit coordinator. The model leaves out page allocation, physical byte offsets, lock management, background writes during recovery and the post-restart checkpoint. Flushing all repaired pages is optional after ARIES recovery.
 
 For further reading, see [UC Berkeley CS 186, Recovery](https://cs186berkeley.net/notes/note14/).
 
@@ -210,4 +216,5 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.
 - `test/board.test.js` checks log placement, checkpoint and restart visibility, and the records discarded at each crash.
 - `sim/index.html`, `sim/ui.js` and `sim/ui.css` provide the interface and explanations.
-- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during each default recovery.
+- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 3,982 normal execution steps and 5,312 restart steps across those configurations.
+- `test/scenarios.test.js` compares the five default examples against hand-computed TT and DPT entries, Redo decisions, Undo order and final values.

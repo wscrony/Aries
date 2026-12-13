@@ -202,6 +202,11 @@ export function createMotion(board){
         reveal(el,beat(tt?1:2))
       }
     }
+    if(f.checkedPage||op==='revert'){
+      const row=resolved('#live-dirty [data-pg="'+p+'"]')
+      if(!prev.dpt[p])reveal(row,beat(2))
+      else changeValue(row?.lastElementChild,prev.dpt[p],beat(2))
+    }
     if(op==='revert'||op==='follow'){
       const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
       if(row){

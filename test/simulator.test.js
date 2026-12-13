@@ -31,7 +31,11 @@ function verifyPool(f){
     assert.ok(f.memory[p].lsn>=f.disk[p].lsn)
     if(f.memory[p].lsn===f.disk[p].lsn)assert.equal(f.memory[p].value,f.disk[p].value)
   }
-  for(const version of Object.values(f.disk))assert.ok(version.lsn<=(f.log.at(-1)?.lsn||0))
+  for(const [p,v] of Object.entries(f.disk)){
+    assert.equal(v.value,v.lsn?f.log.find(r=>r.lsn===v.lsn&&r.page===p)?.after:base[p])
+    const m=f.memory[p]
+    if(m)assert.equal(m.value,m.lsn?all.find(r=>r.lsn===m.lsn&&r.page===p)?.after:base[p])
+  }
 }
 function verify(trace,wanted){
   trace.forEach(verifyPool)
@@ -46,6 +50,12 @@ function verify(trace,wanted){
   for(const t of Object.values(done.tt))assert.equal(t.state,'P')
   assert.deepEqual(done.work,{})
   assert.deepEqual(saved.dpt,{})
+  const tails={}
+  for(const r of saved.log){
+    if(!r.tx)continue
+    assert.equal(r.prev,tails[r.tx]??0,'prevLSN must link to the prior record of the same transaction')
+    tails[r.tx]=r.lsn
+  }
   for(const p of pages){
     assert.equal((done.memory[p]||done.disk[p]).value,wanted[p])
     assert.equal(saved.disk[p].value,wanted[p])
@@ -93,7 +103,8 @@ test('After an interrupted rollback, an old CLR is replayed and followed rather 
   assert.deepEqual(f.filter(s=>s.op==='revert').map(s=>s.lsn),[40,20])
 })
 for(const [index,example] of scenarios.entries()){
-  test(example.name+' recovers every allowed disk version at each crash point',()=>{
+  test(example.name+' recovers each disk version, including crashes during writes and restart',t=>{
+    let settings=0,normal=0,restarts=0
     for(let i=1;i<=records(index).length;i++){
       const max=i===example.rows.length?example.pending||0:0
       for(let held=0;held<=max;held++){
@@ -101,7 +112,9 @@ for(const [index,example] of scenarios.entries()){
         for(const versions of combinations(options)){
           const config=setup(index,i,versions,held), original=structuredClone(config)
           const result=simulate(config)
-          verify(result,expected(config.log))
+          const wanted=expected(config.log)
+          verify(result,wanted)
+          settings++
           const writes=writeFrames(config)
           const end=writes.at(-1)
           for(const step of writes.filter(f=>f.op==='checkpoint')){
@@ -112,25 +125,25 @@ for(const [index,example] of scenarios.entries()){
           }
           for(const k of ['log','memory','disk','tt','dpt','slots','lru','buffer','count','schedule'])assert.deepEqual(end[k],original[k])
           assert.deepEqual(original,config)
-          writes.forEach(verifyPool)
+          for(const f of writes){
+            verifyPool(f)
+            const crash=simulate({...f,index,cutoff:f.log.length})
+            assert.deepEqual(crash[1].log,f.log)
+            assert.deepEqual(crash[1].disk,f.disk)
+            verify(crash,expected(f.log))
+            normal++
+          }
+          for(const f of result.slice(2)){
+            const second=crashAgain(f,index)
+            assert.deepEqual(second[1].disk,f.disk)
+            assert.deepEqual(second[1].log,f.log)
+            verify(second,wanted)
+            restarts++
+          }
         }
       }
     }
-  })
-  test(example.name+' survives a second crash at every recovery step',()=>{
-    const config=setup(index)
-    const frames=simulate(config)
-    for(const f of frames.slice(2)){
-      const second=crashAgain(f,index)
-      assert.deepEqual(second[1].disk,f.disk)
-      assert.deepEqual(second[1].log,f.log)
-      verify(second,expected(config.log))
-    }
-  })
-  test(example.name+' can crash between logging and a page write',()=>{
-    for(const f of writeFrames(setup(index)).slice(1)){
-      verify(simulate({...f,index,cutoff:f.log.length}),expected(f.log))
-    }
+    t.diagnostic(settings+' configurations, '+normal+' normal steps, '+restarts+' restart steps')
   })
 }
 
@@ -172,7 +185,7 @@ test('A buffered commit disappears on crash and its effects are rolled back',()=
   assert.equal(restart[1].log.at(-1).lsn,50)
   verify(restart,base)
 })
-test('Every displayed table and ToUndo number has a corresponding record',()=>{
+test('Transaction pointers identify records and page bounds identify records or pageLSN + 1',()=>{
   for(const [i] of scenarios.entries()){
     const config=setup(i)
     for(const f of [...writeFrames(config),...simulate(config)]){
@@ -184,8 +197,12 @@ test('Every displayed table and ToUndo number has a corresponding record',()=>{
           assert.ok(t.undoNxtLSN<=t.last)
         }
       }
-      for(const [p,rec] of Object.entries(f.dpt))
-        assert.ok(records.some(r=>r.page===p&&r.lsn===rec))
+      for(const [p,rec] of Object.entries(f.dpt)){
+        if(records.some(r=>r.page===p&&r.lsn===rec))continue
+        assert.ok(f.phase>=3)
+        assert.equal(rec,f.disk[p].lsn+1)
+        assert.ok(f.log.some(r=>r.lsn===rec-1&&r.page===p))
+      }
       for(const [tx,n] of Object.entries(f.work)){
         assert.equal(f.tt[tx].undoNxtLSN,n)
         assert.equal(f.tt[tx].state,'U')

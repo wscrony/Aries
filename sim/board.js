@@ -125,7 +125,7 @@ export function operationLabel(r){
 export const transactionIds=ops=>[...new Set(ops.map(op=>op.tx).filter(Boolean))].sort()
 export function operationCells(ids,r,cls){
   const title=operationLabel(r)
-  if(!r.tx)return '<span class="'+cls+' checkpoint-event" style="grid-column:span '+ids.length+'">'+title+'</span>'
+  if(!r.tx)return '<span class="'+cls+' checkpoint-event" style="grid-column:span '+Math.max(1,ids.length)+'">'+title+'</span>'
   return ids.map(id=>id===r.tx?'<span class="'+cls+' t'+id+'">'+title+'</span>':'<span></span>').join('')
 }
 // A merge row compares two inputs captured before the merge, then the
@@ -160,7 +160,7 @@ function workload(f,at){
   $('workload').classList.toggle('with-checkpoint',f.schedule.some(op=>!op.tx))
   $('workload').style.setProperty('--txs',Math.max(ids.length,1))
   $('ops-count').textContent=f.merge?'Schedule':f.schedule.length>9?f.schedule.length+' ops':''
-  $('event-head').innerHTML='<span>#</span>'+ids.map(tx).join('')+'<span>LSN</span>'
+  $('event-head').innerHTML='<span>#</span>'+(ids.map(tx).join('')||'<span>Operation</span>')+'<span>LSN</span>'
   const list=$('events'),old=list.scrollTop
   list.innerHTML=f.schedule.map((r,i)=>{
     const op=operationLabel(r)

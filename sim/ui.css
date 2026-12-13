@@ -628,6 +628,8 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 #mohan small{display:block;font-size:11px;margin-top:2px;color:var(--muted);font-weight:500}
 .author-photo{display:block;max-width:100%;height:min(320px,40vh);margin:0 auto 18px;border-radius:10px}
 .paper{display:inline-block;color:var(--mint);font-weight:650;text-underline-offset:3px;margin:4px 0 10px}
+.developer{color:var(--blue);text-underline-offset:2px}
+.developer:hover,.developer:focus-visible{color:var(--mint);text-decoration-thickness:2px}
 .checkpoint-event{color:var(--blue);background:var(--tint,#edf3ff);text-align:center;font-weight:650}
 .operation.checkpoint-event{border-radius:4px;line-height:1.35}
 .Upcoming .checkpoint-event{background:#f1f4f7}
