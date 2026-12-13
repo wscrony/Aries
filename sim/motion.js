@@ -16,7 +16,7 @@ export function createMotion(board){
   const layer=$('motion-layer'),root=$('board'),guide=$('sequence')
   const reduced=matchMedia('(prefers-reduced-motion: reduce)')
   const tracks=[]
-  let rate=1
+  let rate=1,leadIn=0
   function clear(){
     for(const track of tracks)track.cancel()
     tracks.length=0
@@ -25,9 +25,26 @@ export function createMotion(board){
   }
   function animate(el,frames,delay,duration,easing='linear'){
     if(reduced.matches)return
-    const anim=el.animate(frames,{delay,duration,easing,fill:'backwards'})
+    const anim=el.animate(frames,{delay:delay+leadIn,duration,easing,fill:'backwards'})
     anim.playbackRate=rate
     tracks.push(anim)
+  }
+  // Share the playback clock so a paused or skipped introduction never
+  // races a transfer or hides the first operation of the next phase.
+  function introduce(intro){
+    if(!intro||reduced.matches)return 0
+    const screen=document.createElement('div')
+    screen.id='phase-intro'
+    screen.innerHTML=intro
+    layer.append(screen)
+    const duration=2200
+    animate(screen,[{opacity:0},{opacity:1,offset:.1},{opacity:1,offset:.84},{opacity:0}],0,duration)
+    animate(screen.firstElementChild,[
+      {transform:'translateY(16px) scale(.97)'},
+      {transform:'translateY(0) scale(1)'}
+    ],0,380,soft)
+    animate(screen.querySelector('.phase-timer'),[{transform:'scaleX(0)'},{transform:'scaleX(1)'}],0,duration)
+    return duration
   }
   function relative(el){
     const base=root.getBoundingClientRect(),rect=el.getBoundingClientRect()
@@ -138,7 +155,7 @@ export function createMotion(board){
   function changes(f,prev){
     if(!prev||reduced.matches)return
     const p=f.page,was=prev.memory[p],op=f.op
-    if(was&&p&&['apply','buffer','revert'].includes(op)){
+    if(was&&p&&['apply','buffer','advance-last','revert'].includes(op)){
       const row=resolved('#frames [data-pg="'+p+'"]')
       const when=beat(op==='revert'?1:2)
       changeValue(row?.children[1],was.value,when)
@@ -152,6 +169,17 @@ export function createMotion(board){
       changeValue(resolved('#frames [data-pg="'+key+'"] > span:last-child'),'Dirty',beat(2),'old-state')
     }
     if(op==='load')reveal(resolved('#frames [data-pg="'+p+'"]'),beat(2))
+    if(op==='copy-prev'){
+      const row=resolved('#volatile-log [data-record="'+f.lsn+'"]')
+      reveal(row,beat(0))
+      reveal(row.querySelector('.prev-lsn'),beat(1))
+    }
+    if(op==='advance-last'){
+      const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
+      changeValue(row.querySelector('.last'),prev.tt[f.tx].last,beat(1),'old-last')
+      changeValue(row.querySelector('.undo-nxt'),prev.tt[f.tx].undoNxtLSN,beat(1),'old-nxt')
+      if(!prev.dpt[p])reveal(resolved('#live-dirty [data-pg="'+p+'"]'),beat(2))
+    }
     if(op==='buffer')reveal(resolved('#volatile-log [data-record="'+f.lsn+'"]'),beat(f.buffer.at(-1).type==='END_CKPT'?2:1))
     if(f.phase===2&&['register','scan','dirty','checkpoint'].includes(op)){
       for(const [id,t] of Object.entries(f.tt)){
@@ -201,11 +229,13 @@ export function createMotion(board){
         {backgroundColor:'var(--cue-bg)'}],beat(i)-120,930)
     }
   }
-  function show(f,prev,at){
+  function show(f,prev,at,intro){
     clear()
+    leadIn=0
     const cues=describe(f,prev)
     const clones=departing(f,prev,at)
     board.show(f,at)
+    leadIn=introduce(intro)
     guide.innerHTML=cues.map((c,i)=>'<li><i>'+(i+1)+'</i><span>'+c.label+'</span><strong>'+c.value+'</strong></li>').join('')
     const targets=cues.map(c=>resolved(c.target))
     disappear(f,clones)
@@ -220,6 +250,7 @@ export function createMotion(board){
     }
     // Measure the value after its cue has sized the highlighted cell.
     changes(f,prev)
+    return leadIn
   }
   function finish(){
     for(const a of tracks)a.finish()

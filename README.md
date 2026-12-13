@@ -6,7 +6,7 @@ This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan
 
 Open **Basic recovery** and select **See merge →** beside the transaction table. The log says T2 updated C at LSN 40. The checkpoint still has T2 at 20 and no entry for C. Which values should survive restart analysis?
 
-[See the merge](checkpoint-merge.png) · [Watch the walkthrough](checkpoint-walkthrough.mp4) · [Read Figure 10 in Mohan et al. (1992), p. 124](https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31)
+[Watch T2 link its updates](write-40.mp4) · [See the merge](checkpoint-merge.png) · [Watch the walkthrough](checkpoint-walkthrough.mp4) · [Read Figure 10 in Mohan et al. (1992), p. 124](https://www.cs.cmu.edu/~15849g/readings/mohan92.pdf#page=31)
 
 ![The ARIES simulator showing memory, disk and the transaction schedule](simulator.png)
 
@@ -28,10 +28,25 @@ For [Streamlit Community Cloud](https://docs.streamlit.io/deploy/streamlit-commu
 
 Select **Play** or advance with the arrow keys. Each step has two or three numbered captions. Match their numbers to the highlighted rows. Moving labels show values, log positions or pointers passing between structures. The numbers stay visible after the animation finishes. Press **R** or **Replay step** to repeat just that step. Space pauses and resumes playback, including the current animation. Choose **0.5×** for a slower demonstration. The operating system's reduced motion setting keeps the numbered explanation and skips movement.
 
+A large [phase title](phase-analysis.png) introduces each stage before its first animation. Analysis, Redo and Undo show their position in the three recovery passes. The title uses the same playback clock as the animation. Pause, change speed or step forward at any time.
+
 - **Crash** clears the volatile rows and identifies the lost log records.
 - **Analysis** checks the master record, reads the surviving WAL and rebuilds the two recovery tables.
 - **Redo** compares pageLSN with the candidate LSN. A replay shows the old value changing into the recovered value. A skip leaves the value alone.
 - **Undo** follows the transaction chain and records each reversal in a new CLR.
+
+## How T2 writes its next log record
+
+Choose **Watch LSN 40** under the explanation on the opening screen. On a phone, open **Explain** first. The [two-step animation](write-40.mp4) stops with the new record still in the log buffer. Select a numbered action or use the arrow keys to compare the two states.
+
+| Normal execution | T2 lastLSN | Record 40 prevLSN | C in memory |
+| --- | --- | --- | --- |
+| [1 · Copy prevLSN](copy-prevlsn.png) | 20 | 20 | 300 |
+| [2 · Advance lastLSN](advance-lastlsn.png) | 40 | 20 | 340 |
+
+The first transfer goes **from the transaction table to the log buffer**. The second sends the new LSN back to the same transaction table cell. These are two views of a single write. T2’s next undo target also advances to 40. The checkpoint’s frozen copy still lists 20. A crash during either step loses record 40 because it has yet to reach the WAL file.
+
+The same animation applies to each UPDATE with a predecessor. Choose **Write C = 340** in the schedule to start with the copy step and advance manually. For comparison, the [restart animation](lsn-40.mp4) shows how Analysis later uses those same fields.
 
 ## Why the default checkpoint needs a merge
 
@@ -153,6 +168,7 @@ Try [Checkpoint](index.html#checkpoint) for a second example with three transact
 | --- | --- |
 | Space, Play or Pause | Start, pause or resume playback |
 | Replay step or R | Repeat the current explanation without advancing |
+| Watch LSN 40 | Copy T2’s old lastLSN into prevLSN and advance the transaction table |
 | Analysis → Next step × 3 | Follow the two transaction pointers and the dirty page entry at LSN 40 |
 | See merge → | Jump to the checkpoint comparison during Analysis |
 | END_CKPT | Inspect the transaction table and dirty page table saved in this log record |

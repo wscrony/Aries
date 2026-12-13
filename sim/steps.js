@@ -119,6 +119,13 @@ export function describe(f,previous){
         cue('Fill frame '+(f.slots.indexOf(p)+1),p+' = '+value,memory(p),p+' = '+value,1)]
     }
     case 'hit':return [cue('Read request','Page '+p,event),cue('Cache hit',p+' = '+f.memory[p].value,memory(p)),cue('Disk reads','0',stored)]
+    case 'copy-prev':return [
+      cue('T'+id+' · lastLSN',live[id].last,tx(id)+' .last'),
+      cue('Record '+n+' · prevLSN',r.prev,buffered(n)+' .prev-lsn',String(r.prev))]
+    case 'advance-last':return [
+      cue('Log buffer',lsn(n),buffered(n)+' > b'),
+      cue('T'+id+' · lastLSN',r.prev+' → '+live[id].last,tx(id)+' .last',String(n)),
+      cue('Page '+p,r.before+' → '+r.after,memory(p))]
     case 'buffer': {
       const staged=cue('Log buffer',lsn(n),buffered(n),lsn(n))
       if(p)return [cue(r.type==='CLR'?'Rollback':'T'+id+' writes','Page '+p,r.type==='CLR'?tx(id):event),staged,

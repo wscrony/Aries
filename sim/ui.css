@@ -159,6 +159,8 @@ footer{background:white;border-top:1px solid var(--edge);padding:clamp(11px,1.7v
 #detail{font-size:clamp(13px,.98vw,15px);color:var(--muted);margin-top:4px;line-height:1.4}
 #detail button{font-size:inherit;height:1.75em;padding:0 .55em;margin-left:.5em;border-radius:5px;border-color:var(--edge)}
 #detail button[aria-current=step]{background:var(--cue-bg);border-color:var(--accent);color:var(--accent)}
+#detail #watch-link{color:var(--mint);background:#e8f8f3;border-color:#acdacc;gap:5px;vertical-align:middle}
+#detail #watch-link:hover{background:#cff1e8}
 body:is([data-phase="3"],[data-phase="4"],[data-phase="5"]) #detail{color:var(--accent);font-family:Mono,monospace;letter-spacing:-.035em}
 #playback{margin-top:auto;gap:clamp(18px,2vw,36px);padding-block:clamp(10px,1.5vh,18px)}
 #transport{gap:6px}
@@ -510,6 +512,27 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 #board{position:relative}
 #motion-layer{position:absolute;inset:0;pointer-events:none;z-index:3;overflow:visible;color:var(--accent)}
 #motion-layer>*{position:absolute;opacity:0;pointer-events:none}
+#motion-layer #phase-intro{
+  inset:0;z-index:4;display:grid;place-items:center;border-radius:13px;
+  background:rgba(238,244,249,.77);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)
+}
+.phase-card{
+  position:relative;overflow:hidden;text-align:center;color:white;
+  width:min(690px,85%);padding:clamp(30px,5vh,56px) 22px;border-radius:20px;
+  background:linear-gradient(115deg,color-mix(in srgb,var(--accent) 65%,#101f37),var(--accent));
+  box-shadow:0 20px 50px -18px #0a203666
+}
+.phase-label{display:flex;align-items:center;justify-content:center;gap:11px;font-weight:650;font-size:15px;letter-spacing:.12em;text-transform:uppercase}
+.phase-card strong{display:block;margin:14px 0 12px;font-size:clamp(45px,5.8vw,78px);line-height:1.04;letter-spacing:-.045em}
+.phase-card p{font-size:clamp(17px,1.54vw,22px);text-wrap:balance}
+.phase-timer{position:absolute;inset:auto 0 0;height:5px;background:#ffffffb3;transform-origin:left}
+@media(max-width:991px){
+  #motion-layer #phase-intro{position:fixed;inset:0 0 16vh;border-radius:0}
+  .phase-card{width:calc(100% - 32px);max-width:570px;padding:32px 14px}
+  .phase-label{font-size:12px;letter-spacing:.07em;gap:8px}
+  .phase-label svg{width:22px;height:22px}
+  .phase-card strong{font-size:clamp(36px,10vw,60px)}
+}
 #motion-layer .route{inset:0;overflow:visible;font:500 13px Mono,monospace}
 .route g{filter:drop-shadow(0 2px 3px #1929392b)}
 .old-value{font:500 var(--sz)/1.25 Mono,monospace;color:var(--text);letter-spacing:-.025em}
@@ -525,10 +548,12 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 #board .line>[data-cue]{border-radius:4px;box-shadow:none;color:color-mix(in srgb,white calc(var(--arrived)*100%),var(--ink));background:var(--outline);text-align:center;max-width:calc(100% - 5px)}
 #board .line>[data-cue]:after{left:-18px}
 #board .line>span[data-cue]:last-child{text-align:center}
-#board .tt-line .undo-nxt[data-cue],#board .log-line .prev-lsn[data-cue]{justify-self:end;width:4.5ch;padding-block:2px}
+#board .tt-line :is(.last,.undo-nxt)[data-cue],#board .log-line .prev-lsn[data-cue]{justify-self:end;width:4.5ch;padding-block:2px}
 #board .log-line:has(> b[data-cue]){padding-left:max(21px,var(--cell))}
 #board .log-line > b[data-cue]{max-width:4ch;padding-block:2px}
 .old-value.old-undo{text-align:center;padding-block:2px;color:#69429f}
+.old-value.old-last{text-align:center;padding-block:2px}
+.old-value.old-nxt{text-align:right;color:#69429f}
 #board #live-tx[data-cue]{padding-left:21px}
 .old-value.old-state,.old-value.old-status{font:600 var(--sz)/1.2 Space,sans-serif;color:var(--text);text-align:right}
 .old-value.old-status{color:var(--amber);text-align:left}
@@ -740,7 +765,11 @@ header h1 small{display:block;font-size:11.5px;letter-spacing:0;font-weight:500;
   #workload.merging .band{border-radius:10px 10px 0 0}
   #workload.merging{margin-bottom:var(--gap)}
 }
+@media(min-width:761px) and (max-width:991px){
+  body[data-linking] #board{grid-template-areas:'ram disk' 'buffer wal' 'tables pages' 'pool schedule'}
+}
 @media(max-width:760px){
+  body[data-linking] #board{grid-template-areas:'ram' 'buffer' 'tables' 'pool' 'disk' 'wal' 'pages' 'schedule'}
   body[data-phase="2"] #board:not(:has(#workload.merging)){grid-template-areas:'ram' 'tables' 'disk' 'wal' 'buffer' 'pool' 'pages' 'schedule'}
   #detail:has(button){line-height:2}
 }

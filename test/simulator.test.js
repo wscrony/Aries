@@ -291,6 +291,47 @@ test('A page eviction forces only the WAL through that page, leaving COMMIT pend
     verify(simulate({...e,index:0,cutoff:7}),{...base,A:150})
   }
 })
+test('T2 copies lastLSN 20 into record 40 before advancing its log tail and changing C',()=>{
+  const trace=writeFrames(setup())
+  const i=trace.findIndex(f=>f.op==='copy-prev'&&f.lsn===40)
+  const [read,copy,advance]=trace.slice(i-1,i+2)
+  assert.equal(read.tt[2].last,20)
+  assert.equal(read.memory.C.value,300)
+  assert.equal(copy.schedule[copy.event].lsn,40)
+  assert.deepEqual(copy.tt,read.tt)
+  assert.deepEqual(copy.memory,read.memory)
+  assert.deepEqual(copy.dpt,read.dpt)
+  assert.equal(copy.buffer.length,1)
+  assert.equal(copy.buffer[0].prev,read.tt[2].last)
+  assert.equal(copy.buffer[0].lsn,40)
+  assert.equal(advance.op,'advance-last')
+  assert.equal(advance.count,copy.count)
+  assert.deepEqual(advance.buffer,copy.buffer)
+  assert.deepEqual(advance.tt[2],{state:'U',last:40,undoNxtLSN:40})
+  assert.deepEqual(advance.memory.C,{value:340,lsn:40})
+  assert.equal(advance.dpt.C,40)
+  for(const f of [copy,advance]){
+    assert.deepEqual(f.log,read.log)
+    assert.deepEqual(f.disk,read.disk)
+    assert.deepEqual(simulate({...f,index:0,cutoff:f.log.length})[1].lost,[40])
+  }
+})
+
+test('Only updates with a predecessor split the write into two steps',()=>{
+  for(const [index] of scenarios.entries()){
+    const trace=writeFrames(setup(index))
+    const expectedLinks=records(index).filter(r=>r.type==='UPDATE'&&r.prev)
+    const copies=trace.filter(f=>f.op==='copy-prev')
+    assert.deepEqual(copies.map(f=>f.lsn),expectedLinks.map(r=>r.lsn))
+    for(const f of copies){
+      const next=trace[trace.indexOf(f)+1]
+      assert.equal(f.buffer.at(-1).prev,f.tt[f.tx].last)
+      assert.equal(next.tt[f.tx].last,f.lsn)
+      assert.deepEqual(next.buffer,f.buffer)
+    }
+  }
+})
+
 test('Every schedule cell maps to one operation and reads generate no log records',()=>{
   for(const [i] of scenarios.entries()){
     const config=setup(i)

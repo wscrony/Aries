@@ -136,8 +136,15 @@ function decorate(text){
 function showDetail(f){
   const detail=$('detail')
   detail.textContent=f.detail
+  if(basicPreview()){
+    const link=document.createElement('button')
+    link.id='watch-link'
+    link.innerHTML=icon('play',13)+'Watch LSN 40'
+    link.onclick=()=>watchWrites('link')
+    detail.append(link)
+  }
   if(!f.action)return
-  const steps=trace.map((frame,i)=>({frame,i})).filter(({frame})=>frame.action&&frame.lsn===f.lsn)
+  const steps=trace.map((frame,i)=>({frame,i})).filter(({frame})=>frame.action&&frame.phase===f.phase&&frame.lsn===f.lsn)
   if(steps.length<2)return
   for(const [j,{frame,i}] of steps.entries()){
     const link=document.createElement('button')
@@ -148,10 +155,29 @@ function showDetail(f){
     detail.append(link)
   }
 }
+function phaseIntro(f){
+  const i=f.phase
+  const label=['Before crash','System failure','Recovery · Phase 1 of 3','Recovery · Phase 2 of 3','Recovery · Phase 3 of 3','Recovery complete'][i]
+  const title=i===0?'Normal execution':phases[i]
+  const purpose=[
+    'Follow each write from memory to disk.',
+    'Memory is lost. The WAL and data pages survive.',
+    'Rebuild the transaction and dirty page tables.',
+    'Replay changes still missing from the data pages.',
+    'Roll back unfinished work in reverse log order.',
+    'Check which changes survived the crash.'
+  ][i]
+  return '<div class="phase-card"><div class="phase-label">'+icon(phaseIcons[i],26)+label+'</div>'+
+    '<strong>'+title+'</strong><p>'+purpose+'</p><i class="phase-timer"></i></div>'
+}
+let leadIn=0
 function render(){
   const f=now(),end=trace.length-1
+  const previousPhase=document.body.dataset.phase
+  const introduce=previousPhase!==undefined&&(Number(previousPhase)!==f.phase||f.op==='initial')
   document.body.style.setProperty('--accent',colors[f.phase])
   document.body.dataset.phase=f.phase
+  document.body.toggleAttribute('data-linking',f.op==='copy-prev'||f.op==='advance-last')
   const name=scenarios[scenario].name
   $('scenario').title=name
   $('scenario').innerHTML=icon('layers',17)+'<span>'+name+'</span><span class="short">'+['Basic','Checkpoint','Rollback','Buffer','Twice'][scenario]+'</span>'+icon('menu',15)
@@ -181,7 +207,13 @@ function render(){
   $('recrash').hidden=!prior&&f.phase===1
   $('recrash').innerHTML=prior?icon('back')+'Original run':icon('flash',16)+(f.phase===0?'Crash now':'Crash again')
   updatePlay()
-  motion.show(f,trace[at-1],at)
+  leadIn=motion.show(f,trace[at-1],at,introduce?phaseIntro(f):'')
+  if(f.op==='copy-prev'&&matchMedia('(max-width:991px)').matches){
+    const top=$('buffer-device').getBoundingClientRect().top
+    const bottom=$('live-tx').getBoundingClientRect().bottom
+    const limit=Math.min(innerHeight,document.querySelector('footer').getBoundingClientRect().top)
+    if(top<0||bottom>limit)$('buffer-device').scrollIntoView({block:'start'})
+  }
 }
 function updatePlay(){
   const title=playing?'Pause':at===trace.length-1?'Replay':'Play'
@@ -216,7 +248,7 @@ function queue(rest){
   clearTimeout(timer)
   const f=now()
   const duration=f.merge?12500:f.manual?4400:Math.max(5300,Math.min(8400,(f.why.length+f.title.length)*48))
-  const delay=rest??duration/speed
+  const delay=rest??(duration+leadIn)/speed
   deadline=performance.now()+delay
   timer=setTimeout(advance,delay)
 }
@@ -265,7 +297,10 @@ function watchWrites(mode){
     prior=null
   }
   trace=[...writeFrames(config),...simulate(config)]
-  go(checkpoint?trace.findIndex(f=>f.op==='buffer'&&f.buffer.at(-1)?.type==='BEGIN_CKPT'):0)
+  const start=checkpoint?trace.findIndex(f=>f.op==='buffer'&&f.buffer.at(-1)?.type==='BEGIN_CKPT'):
+    mode==='link'?trace.findIndex(f=>f.op==='copy-prev'&&f.lsn===40):0
+  go(start)
+  if(mode==='link')playUntil=at+1
   if(checkpoint)playUntil=trace.findIndex(f=>f.op==='publish')
   if(mode==='writes')playUntil=trace.findIndex(f=>f.op==='before')
   playing=true
@@ -319,6 +354,7 @@ $('mohan').onclick=()=>{
 function guide(){
   open('How recovery works',`<p>ARIES is a way to recover a database after a crash. A <b>transaction</b> is a group of changes that must succeed or fail together. A commit becomes final when its <b>END</b> record is durable. ARIES keeps committed changes and removes unfinished ones.</p>
   <h3>Watch a checkpoint</h3><p>Basic recovery opens just before the crash. Press <b>Play</b> to rewind and watch the entire run. T1 and T2 write A and B before BEGIN at 30. ARIES takes copies while T2 is still at 20. T2 writes C at 40. END_CKPT at 50 saves the earlier copies, which omit C. Only then does the master record point to 30. Choose <b>Master record → Watch checkpoint</b> to pause at that change.</p>
+  <h3>Watch LSN 40</h3><p>In Basic recovery, choose <b>Watch LSN 40</b> to see how T2 links two updates. The first step copies lastLSN 20 into record 40’s prevLSN in the log buffer. The next step sends 40 back to T2’s lastLSN. Page C changes to 340 while record 40 still points to 20. Select either numbered action to replay it.</p>
   <h3>Follow the numbers</h3><p>Follow the numbered highlights in order. The matching captions below the tables show what to read, compare or change. Moving labels trace copied values and log references. Press <b>R</b> or <b>Replay step</b> to watch the current step again without advancing. Select 0.5× for a slower walkthrough.</p>
   <h3>Try both outcomes</h3><p>In Basic recovery, compare <b>Crash now</b> with <b>Flush log</b> followed by a crash. The schedule calls the action Commit. The log marks it with END. Until END reaches the WAL, the commit can be lost. Restart with the circular arrow to repeat the experiment.</p>
   <h3>Read the transaction schedule</h3><p>Read the rows from top to bottom, one operation at a time. Each transaction has its own column. Checkpoint rows span all columns. Select a row to revisit that operation, or press S to see the full schedule. Amber marks a buffered record. A crossed-out LSN was lost in the crash. Reads create no WAL entries. ARIES does not consult the schedule during recovery.</p>
@@ -416,6 +452,7 @@ function showBuffered(lsn){
   const pending=r.commit?'The transaction requested a commit. A crash before this record reaches disk will leave the transaction unfinished.':
     r.type==='END_CKPT'?'These table copies are still in memory. A crash now would discard the checkpoint.':
     r.type==='BEGIN_CKPT'?'The checkpoint has started. The master record will change only after the END record reaches disk.':
+    f.op==='copy-prev'&&f.lsn===lsn?'The log buffer holds the new UPDATE. The next step advances lastLSN and updates page '+r.page+'.':
     r.page?'Page '+r.page+' changed from '+r.before+' to '+r.after+' in memory. Its disk copy cannot advance to this version until LSN '+r.lsn+' is durable.':'This record is still volatile.'
   const index=f.schedule.findIndex(e=>e.lsn===r.lsn)
   open('LSN '+r.lsn+' · '+recordName(r),'<p>'+pending+'</p><div class="pairs"><span>'+(r.tx?'T'+r.tx:'System')+'</span><span>flushedLSN <b>'+(f.log.at(-1)?.lsn||0)+'</b></span></div>'+
@@ -579,7 +616,9 @@ function selectDevice(id){
     const heading=(tx?'Transaction table':'Dirty page table')+' · '+label
     const where=saved?(cp?'WAL file':'Log buffer')+' · END_CKPT at LSN '+source.lsn:room
     const initializing=tx&&!saved&&f.op==='register'&&+k===f.tx
-    const message=initializing?'This is a temporary pointer. Analysis reads prevLSN from record '+n+' itself and initializes UndoNxtLSN to '+t.undoNxtLSN+' before processing the record type.':
+    const linking=tx&&!saved&&f.op==='copy-prev'&&+k===f.tx
+    const message=linking?'Record '+f.lsn+' now holds '+n+' in prevLSN. The transaction table still points to '+n+' until the next step advances lastLSN to '+f.lsn+'.':
+      initializing?'This is a temporary pointer. Analysis reads prevLSN from record '+n+' itself and initializes UndoNxtLSN to '+t.undoNxtLSN+' before processing the record type.':
       tx?'The latest record for '+label+(saved?' at capture was ':' is ')+n+'. '+(t.undoNxtLSN?'If rollback is required, visit LSN '+t.undoNxtLSN+' next.':'Zero means that rollback has no more work.'):
       'The first change that may need replay for '+k+' is at '+n+'. Redo still checks pageLSN before applying it.'
     const links=row(n,(f.buffer.some(r=>r.lsn===n)?'Buffered ':'Open ')+field+' · LSN '+n)+

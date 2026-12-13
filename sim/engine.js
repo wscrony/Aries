@@ -512,7 +512,15 @@ export function writeFrames(config){
     if(type==='UPDATE'&&schedule[count]?.op==='R')read()
     else if(p)fetchPage(pool,p,add,'Use the cached copy of '+p+'.',{tx})
     if(schedule[count]?.lsn===lsn)tag.event=count++
+    const linked=type==='UPDATE'&&r.prev!==0
     buffer.push(r)
+    // One write, two observable states. Copy the old log tail before
+    // track() advances it. The new record is still volatile in both states.
+    if(linked){
+      add('copy-prev','Copy T'+tx+'’s lastLSN into record '+lsn,
+        'T'+tx+'’s previous record is '+r.prev+'. Copy that number into prevLSN of the new UPDATE in the log buffer. T'+tx+' still points to '+r.prev+'.',
+        'LSN '+lsn+' · Write '+p,{...tag,action:'Copy prevLSN'})
+    }
     if(p){
       track(tt,r)
       memory[p]={value:after,lsn};dpt[p]??=lsn
@@ -520,8 +528,12 @@ export function writeFrames(config){
     else if(tx)track(tt,r)
     const commit=r.commit
     const during=p&&cp&&lsn>cp.begin&&lsn<cp.lsn
-    add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
-      during&&cp.early&&r.prev?'The checkpoint copies are frozen. T'+tx+' writes '+p+', copying its old lastLSN '+r.prev+' into record '+lsn+' as prevLSN. Its lastLSN then advances to '+lsn+'.':
+    if(linked){
+      add('advance-last','T'+tx+' · lastLSN '+r.prev+' → '+lsn,
+        'Record '+lsn+' keeps prevLSN '+r.prev+'. Set lastLSN and UndoNxtLSN to '+lsn+' and update '+p+' to '+after+'.'+
+          (during&&cp.early?' The checkpoint copies stay frozen.':''),
+        'LSN '+lsn+' · Write '+p,{lsn,tx,page:p,action:'Advance lastLSN'})
+    }else add('buffer',p?'T'+tx+' writes '+p+(during?' during the checkpoint':' in memory'):commit?'T'+tx+' requests commit':'Stage '+type+' in the log buffer',
       during?'T'+tx+' changes '+p+' from '+r.before+' to '+after+' while the checkpoint is open. '+(cp.early?'The table copies are already frozen. Only the scan will see this update.':'The checkpoint will capture this change.'):
       p?'The value changes from '+r.before+' to '+after+'. Keep LSN '+lsn+' in memory until a log flush. The page must wait for this record before it can reach disk.':
       type==='BEGIN_CKPT'?'The checkpoint begins at LSN '+lsn+'. Transactions can keep working while the recovery tables are captured.':
