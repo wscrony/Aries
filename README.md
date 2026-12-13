@@ -122,7 +122,22 @@ Select **Interrupted rollback → Undo**. T2's latest record is CLR 70, but its 
 
 The transaction table shows the transaction’s state, lastLSN and UndoNxtLSN. Select a transaction to follow either pointer. U means unprepared. P means prepared and awaiting a decision. The schedule calls the commit operation **Commit**. Its log record is **END · commit**. An END removes the transaction. Analysis writes a missing END only for a U transaction whose UndoNxtLSN is zero.
 
-In **Basic recovery**, choose **Undo** and advance one step. Undo reverses C at 40 and writes compensation log record (CLR) 200. T2 now has lastLSN 200 and UndoNxtLSN 20. Select **Crash again** here. Analysis copies the CLR’s pointer. Undo resumes with B at 20. After CLR 210, the pointer is zero. A crash before END now leaves only the missing END to write for T2.
+### Where do the two CLR pointers come from?
+
+[Watch T2 write both CLRs](undo-clr.mp4) or choose **Basic recovery → Undo** and advance three steps. The numbered controls let you revisit each copy. Select a field in the right-hand panel to inspect its source or destination.
+
+1. **[prevLSN](clr-prev.png)** links the new record to T2's previous log record. Copy T2’s current lastLSN (40) from the transaction table.
+2. **[UndoNxtLSN](clr-next.png)** tells Undo where to resume. Read prevLSN (20) from UPDATE 40, the record being undone.
+3. **[Update TT](undo-pointer.png)** restores C to 300 and appends CLR 200. Follow 200 into T2's lastLSN and 20 into its UndoNxtLSN. The page also takes pageLSN 200.
+
+| UPDATE being undone | New CLR | prevLSN from T2.lastLSN | UndoNxtLSN from UPDATE.prevLSN | T2 after append (lastLSN, UndoNxtLSN) |
+| --- | --- | --- | --- | --- |
+| 40 · C | 200 | 40 | 20 | (200, 20) |
+| 20 · B | 210 | 200 | 0 | (210, 0) |
+
+The [second CLR](clr-210.png) makes the distinction clear. T2 last wrote CLR 200, yet it is undoing UPDATE 20. UPDATE 20 has no predecessor, so the simulator displays a zero as the end of the chain. END 220 then removes T2.
+
+Try **Crash again** during either draft step. The draft has no durable record, so recovery still has to undo that UPDATE. After CLR 200 reaches the WAL, Analysis recovers the pointer to 20. After CLR 210, a crash before END leaves only the missing END to write for T2.
 
 ![T2 after the first CLR showing lastLSN 200 and UndoNxtLSN 20](undo-pointer.png)
 
@@ -225,10 +240,11 @@ Run `npm ci`, `npm test` and `npm run build` from this directory to install depe
 - `sim/engine.js` generates the log, normal execution, recovery snapshots and restart branches.
 - `sim/steps.js` derives the numbered explanations from the previous and current snapshots.
 - `sim/motion.js` animates the linked records and page values independently of recovery state.
+- `test/clr.test.js` checks both pointer sources, the transaction table updates, and crashes before and after a CLR reaches the WAL.
 - `test/decisions.test.js` checks the running minimum, the Redo scan and skip conditions, and the next Undo choice after crashes.
 - `test/steps.test.js` checks the explanations across scenarios, restarts, checkpoint publication and partial log flushes.
 - `sim/board.js` renders the linked memory, disk and schedule tables and the expanded log view.
 - `test/board.test.js` checks log placement, checkpoint and restart visibility, and the records discarded at each crash.
 - `sim/index.html`, `sim/ui.js` and `sim/ui.css` provide the interface and explanations.
-- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 5,816 restart steps across those configurations.
+- `test/simulator.test.js` checks all 234 supported combinations of crash point, buffered records and disk versions, schedule order, log flushes, cache hits, clean and dirty evictions, disk coverage for every resident page, and second crashes during recovery for every configuration. The suite checks 5,325 normal execution steps and 6,829 restart steps across those configurations.
 - `test/scenarios.test.js` compares the five default examples against hand-computed TT and DPT entries, Redo decisions, Undo order and final values.

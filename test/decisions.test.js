@@ -47,7 +47,7 @@ test('Undo chooses the largest eligible pointer, then compares the remaining wor
   assert.deepEqual(start.rows.map(r=>[r.label,r.value,r.best]),[['T2',20,20],['T3',40,40]])
   assert.match(decisionTable(start),/max\(20, 40\).*Undo next LSN 40/)
   assert.equal(decision(trace,'end').lsn,20)
-  assert.equal(decision(simulate(setup()),'revert',40).lsn,20)
+  assert.equal(decision(simulate(setup()),'select-undo').lsn,20)
   const empty=simulate(setup(4,1))
   assert.match(decisionTable(decision(empty,'begin-redo')),/DPT is empty/)
   assert.match(decisionTable(decision(empty,'begin-undo')),/ToUndo is empty/)
@@ -59,7 +59,9 @@ test('The comparison panel agrees with the recovery trace after repeated crashes
       const d=decisionFor(f,trace[i-1])
       if(!d)continue
       assert.doesNotMatch(decisionTable(d),/undefined|NaN|Infinity/)
-      if(d.kind==='max'){
+      if(d.kind==='clr'){
+        for(const r of d.routes)if(r.result!==undefined)assert.equal(r.result,r.value)
+      }else if(d.kind==='max'){
         const next=trace.slice(i+1).find(step=>['revert','follow'].includes(step.op))
         assert.equal(d.lsn,next?.lsn??null)
       }else if(d.kind==='min'){

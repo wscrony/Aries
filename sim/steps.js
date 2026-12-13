@@ -24,6 +24,26 @@ const readMaster=f=>cue('Read master',f.master?lsn(f.master):'No pointer',master
 // Redo raised recLSN or changed pageLSN. Playback never mutates a table.
 export function decisionFor(f,previous){
   const {op,page:p,lsn:n}=f
+  if(f.draft||op==='revert'){
+    const saved=op==='revert'
+    const clr=f.draft||f.log.find(r=>r.lsn===f.generated[0])
+    const id=clr.tx,update=f.log.find(r=>r.lsn===clr.undo)
+    const before=previous.tt[id],after=f.tt[id]
+    // Each route is an actual field copy. A blank destination is a field
+    // the draft has not read yet. Zero is a valid end-of-chain pointer.
+    const routes=saved?[
+      {from:'LSN',value:clr.lsn,to:'lastLSN',old:before.last,result:after.last,
+        source:wal(clr.lsn)+' > b',target:tx(id)+' .last'},
+      {from:'UndoNxtLSN',value:clr.undoNxtLSN,to:'UndoNxtLSN',old:before.undoNxtLSN,result:after.undoNxtLSN,
+        source:wal(clr.lsn)+' .kind',target:tx(id)+' .undo-nxt'}
+    ]:[
+      {from:'T'+id+' · lastLSN',value:before.last,to:'prevLSN',result:clr.prev,
+        source:tx(id)+' .last',target:'#clr-prev',device:'tt-'+id},
+      {from:'UPDATE '+n+' · prevLSN',value:update.prev,to:'UndoNxtLSN',result:clr.undoNxtLSN,
+        source:wal(n)+' .prev-lsn',target:'#clr-next',device:'lsn-'+n}
+    ]
+    return {kind:'clr',title:'CLR '+clr.lsn+' · T'+id,clr,saved,routes,active:op==='clr-prev'?0:1}
+  }
   if(op==='pass'){
     const r=f.log.find(x=>x.lsn===n)
     return {kind:'test',title:'Redo scan',rows:[
@@ -50,8 +70,8 @@ export function decisionFor(f,previous){
     return {kind:'test',title:'Redo test · '+p,rows,lsn:n,result,action:op==='apply'?'Replay':'Skip'}
   }
   const redo=op==='begin-redo'
-  const next=op==='end'||(['revert','follow'].includes(op)&&f.work[f.tx])
-  if(!redo&&op!=='begin-undo'&&!(next&&Object.keys(f.work).length))return null
+  const next=op==='end'||(op==='follow'&&f.work[f.tx])
+  if(!redo&&op!=='begin-undo'&&op!=='select-undo'&&!(next&&Object.keys(f.work).length))return null
   // Only outstanding undo pointers participate. A prepared transaction
   // may have a large lastLSN but cannot win this comparison.
   let best=null
@@ -214,6 +234,7 @@ export function describe(f,previous){
         cue('Replay '+p,was.value+' → '+f.memory[p].value,memory(p)+' b',p+' = '+f.memory[p].value)]
     }
     case 'begin-undo':
+    case 'select-undo':
       if(!queue.length)return [classify(),cue('Undo','No work',work)]
       return [cue('Compare UndoNxtLSN',list(Object.values(f.work)),tt),
         cue('Maximum',lsn(queue[0]),'#ram-meta [data-device="pending-'+queue[0]+'"]'),
@@ -222,6 +243,13 @@ export function describe(f,previous){
       const next=r.type==='CLR'?r.undoNxtLSN:r.prev
       return [fromLog(),cue(r.type==='CLR'?'UndoNxtLSN':'prevLSN',next?lsn(next):'End of chain',wal(n)+(r.type==='CLR'?' .kind':' > span:last-child')),
         cue('ToUndo',list(queue),work,next?lsn(next):'')]
+    }
+    case 'clr-prev':
+    case 'clr-next': {
+      const d=decisionFor(f,previous)
+      const route=d.routes[d.active]
+      return [cue(route.from,route.value,route.source),
+        cue('CLR '+d.clr.lsn+' · '+route.to,route.result,route.target,String(route.result))]
     }
     case 'revert': {
       const clr=log.find(x=>x.lsn===f.generated[0])

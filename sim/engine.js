@@ -219,10 +219,12 @@ export function readPage(frame,p){
   return events
 }
 
-function writeLog(log,tt,tx,type,extra={}){
+function recoveryRecord(log,tt,tx,type){
   // Reserve 200 and above for restart records so discarded, buffered LSNs
   // never alias an unrelated recovery record in the teaching timeline.
-  const r={tx,lsn:Math.max(200,log.at(-1).lsn+10),type,prev:tt[tx].last,...extra}
+  return {tx,lsn:Math.max(200,log.at(-1).lsn+10),type,prev:tt[tx].last}
+}
+function appendRecovery(log,tt,r){
   log.push(r)
   track(tt,r)
   return r
@@ -374,7 +376,7 @@ export function simulate(config){
   }
   const generated=[]
   const {closed,losers,prepared,redoLSN}=finishAnalysis(tt,dpt,id=>{
-    generated.push(writeLog(log,tt,id,'END').lsn)
+    generated.push(appendRecovery(log,tt,recoveryRecord(log,tt,id,'END')).lsn)
   })
   add('classify','Finish Analysis',
     (closed.length?'Write the missing END for '+statusName(closed)+' with UndoNxtLSN 0. ':'')+
@@ -442,13 +444,14 @@ export function simulate(config){
     const r=record(lsn), {tx,page:p}=r
     const tag={lsn,tx,page:p}
     const next=r.type==='CLR'?r.undoNxtLSN:r.prev
-    function advanceUndo(){
-      tt[tx].undoNxtLSN=next
-      if(next)work[tx]=next
+    function syncWork(){
+      const pointer=tt[tx].undoNxtLSN
+      if(pointer)work[tx]=pointer
       else delete work[tx]
     }
     if(r.type==='CLR'){
-      advanceUndo()
+      tt[tx].undoNxtLSN=next
+      syncWork()
       add('follow','Follow CLR '+lsn+' to '+(next||'the end'),
         `This compensation already reversed entry ${r.undo}. Follow UndoNxtLSN to avoid undoing that update a second time.`,
         'UndoNxtLSN = '+next+'   ·   Never undo a CLR.',tag)
@@ -456,22 +459,42 @@ export function simulate(config){
       fetchPage(pool,p,add,'Undo needs this copy to reverse the unfinished change.',tag)
       const value=memory[p].value
       const wasClean=memory[p].lsn===disk[p].lsn
-      const clr=writeLog(log,tt,tx,'CLR',{page:p,before:value,after:r.before,undoNxtLSN:next,undo:lsn})
-      advanceUndo()
+      // A draft is only a teaching overlay. Until appendRecovery the page,
+      // WAL, transaction table and work queue retain their pre-undo values.
+      const clr={...recoveryRecord(log,tt,tx,'CLR'),page:p,before:value,after:r.before,undo:lsn}
+      const detail='CLR '+clr.lsn
+      add('clr-prev','Copy T'+tx+'’s lastLSN into CLR '+clr.lsn,
+        'Read '+clr.prev+' from the transaction table. Set prevLSN to '+clr.prev+' to link this CLR to T'+tx+'’s latest log record.'+
+        (clr.prev!==lsn?' The UPDATE being undone is at '+lsn+'.':' The draft is still outside the WAL.'),
+        detail,{...tag,action:'prevLSN',draft:clr})
+      clr.undoNxtLSN=r.prev
+      add('clr-next','Copy UPDATE '+lsn+'’s prevLSN into the CLR',
+        'Read prevLSN from the UPDATE being undone. Copy '+next+' into UndoNxtLSN. '+
+        (next?'After undoing '+lsn+', T'+tx+' will resume at '+next+'.':'Zero marks the end of T'+tx+'’s chain.'),
+        detail,{...tag,action:'UndoNxtLSN',draft:clr})
+      appendRecovery(log,tt,clr)
+      syncWork()
       memory[p]={value:r.before,lsn:clr.lsn}
       // A CLR starts a new dirty interval if Redo found a clean copy.
       if(wasClean||dpt[p]===undefined)dpt[p]=clr.lsn
-      add('revert',`Undo T${tx} on ${p} from ${value} to ${r.before}`,
-        `Restore the old value and log this reversal as CLR ${clr.lsn}. The page now carries that new LSN. A second crash can replay the reversal safely.`,
-        'CLR '+clr.lsn+'   ·   UndoNxtLSN = '+next,{...tag,generated:[clr.lsn]})
+      add('revert',`Restore ${p} and update T${tx} from CLR ${clr.lsn}`,
+        `Restore ${p} from ${value} to ${r.before}. Append CLR ${clr.lsn}. Its LSN becomes pageLSN and T${tx}’s lastLSN. Copy its UndoNxtLSN (${next}) into T${tx}.`,
+        detail,{...tag,action:'Update TT',generated:[clr.lsn]})
+      if(next){
+        const largest=Math.max(...Object.values(work))
+        add('select-undo','Select the next record to undo',
+          'T'+tx+' now points to '+next+'. Compare all remaining UndoNxtLSN values. The largest is '+largest+'.',
+          'To undo   { '+fmt(pendingList(work))+' }',{lsn:largest})
+      }
     }else{
-      advanceUndo()
+      tt[tx].undoNxtLSN=next
+      syncWork()
       add('follow',`Follow T${tx} back to ${next||'the beginning'}`,
         `Entry ${lsn} is an ${r.type} record. It changes no page, so follow its prevLSN to the previous record of T${tx}.`,
         'prevLSN = '+(next||'none'),tag)
     }
     if(!next){
-      const end=writeLog(log,tt,tx,'END')
+      const end=appendRecovery(log,tt,recoveryRecord(log,tt,tx,'END'))
       add('end','Close T'+tx+' with END',
         `No older changes remain for T${tx}. Append END at ${end.lsn} and remove T${tx} from the transaction table.`,
         Object.keys(work).length?'Still pending   { '+fmt(pendingList(work))+' }':'All rollbacks are complete.',{lsn:end.lsn,tx,generated:[end.lsn]})

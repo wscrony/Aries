@@ -45,7 +45,7 @@ function record(f,r,ram){
     (end?', transaction table with '+nt+' entries and dirty page table with '+nd+' entries':', previous LSN '+(r.prev||'none'))+(ram?', in memory':', saved on disk')
   const payload=end?
     '<span class="checkpoint-data"><span>TT · '+nt+'</span><span>DPT · '+nd+'</span><i aria-hidden="true">›</i></span>':
-    '<span>'+(r.page||'—')+'</span><span>'+change+'</span><span class="prev-lsn">'+(r.prev||'—')+'</span>'
+    '<span>'+(r.page||'—')+'</span><span>'+change+'</span><span class="prev-lsn">'+(r.prev||(f.draft?.undo===r.lsn?'0':'—'))+'</span>'
   return row((ram?'buffered-':'lsn-')+r.lsn,style,label,
     '<b>'+r.lsn+'</b><span>'+tx(r.tx)+'</span><span class="kind '+r.type+(r.commit?' commit':'')+'">'+recordName(r)+'</span>'+payload,r)
 }
@@ -159,7 +159,24 @@ function scanPath(f){
   })
   return '<div class="scan-path" role="group" aria-label="Forward WAL scan"><span>WAL →</span>'+buttons.join('')+'</div>'
 }
+function clrTable({routes,saved,clr,active}){
+  const {lsn,tx,undo,page,before,after,undoNxtLSN}=clr
+  const head=saved?['Saved CLR '+lsn,'Transaction table · T'+tx]:['Copy from','Draft CLR '+lsn]
+  const rows=routes.map((r,i)=>{
+    const ready=r.result!==undefined
+    const state=saved?'saved':i===active?'current':ready?'filled':'pending'
+    const source=key(saved?'lsn-'+lsn:r.device,'<span>'+r.from+'</span><b>'+r.value+'</b>','clr-from')
+    const prior=saved?'<small>'+r.old+' → </small>':''
+    const value='<b id="'+(i?'clr-next':'clr-prev')+'">'+(ready?r.result:'—')+'</b>'
+    const dest=key(saved?'tt-'+tx:'draft','<span>'+r.to+'</span><div>'+prior+value+'</div>','clr-to')
+    return '<div class="clr-route '+state+'">'+source+'<i aria-hidden="true">→</i>'+dest+'</div>'
+  }).join('')
+  const footer=saved?['T'+tx+' · ToUndo',undo+' → '+(undoNxtLSN||'Done')]:['Undo UPDATE '+undo,page+' · '+before+' → '+after]
+  return '<div class="clr-head"><span>'+head[0]+'</span><span>'+head[1]+'</span></div>'+rows+
+    key(saved?'work':'lsn-'+undo,'<span>'+footer[0]+'</span><b>'+footer[1]+'</b>','decision-result')
+}
 export function decisionTable(d){
+  if(d.kind==='clr')return clrTable(d)
   const {rows,kind,lsn}=d
   const min=kind==='min',test=kind==='test'
   if(!rows.length)return '<div class="decision-empty"><b>'+(min?'DPT is empty':'ToUndo is empty')+

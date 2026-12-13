@@ -385,7 +385,10 @@ function guide(){
   <a class="paper" href="https://cs.uwaterloo.ca/~david/cs448/aries-mohan.pdf#page=32" target="_blank" rel="noopener noreferrer">Mohan et al. · Figure 11, page 125 ↗</a>
   <h3>3 · Undo</h3><p>Start with the largest UndoNxtLSN among unprepared transactions. A CLR updates lastLSN to its own LSN and moves UndoNxtLSN back to the next record. Undo unfinished changes in reverse order, writing a compensation log record (CLR) for each reversal. A CLR points to the next record to visit and is never undone.</p>
   <p>In <b>Interrupted rollback</b>, choose <b>Undo</b> to compare T2’s 20 with T3’s 40. The maximum is 40. After T3 closes, T2’s 20 is next.</p>
-  <h3>Try an experiment</h3><p>Choose a crash point and saved versions with <b>Experiment</b>. During Undo, select <b>Crash again</b> after a CLR appears. Restart from the surviving log and disk, then use <b>Original run</b> to return.</p>
+  <h3>Watch a CLR take shape</h3>
+  <p>In <b>Basic recovery → Undo</b>, advance three steps. T2’s lastLSN (40) becomes CLR 200’s prevLSN. UPDATE 40 supplies its own prevLSN (20) as the CLR’s UndoNxtLSN. Once the CLR is logged, T2’s two fields become 200 and 20.</p>
+  <p>Continue to CLR 210. It links to CLR 200, even though the update being undone is at 20. UPDATE 20 has no predecessor, so UndoNxtLSN is 0. The next END removes T2.</p>
+  <h3>Try an experiment</h3><p>Select <b>Crash again</b> while a CLR is a draft, then try again after it reaches the WAL. Only the saved CLR survives. Use <b>Original run</b> to return.</p>
   <h3>Controls</h3><p>Space plays or pauses. Left and Right move one step. Home and End jump to the first and last steps. Scroll the WAL file or press [ and ] to browse the log. Inspect data opens the full list.</p>
   <h3>Model assumptions</h3><p>Each page holds one value. The log buffer holds up to three records. The log writer flushes a prefix for page writes, commits and scheduled log writes. During recovery, new records are flushed in the same step. Restart records use LSNs from 200 to keep them distinct from lost entries. Basic recovery copies the tables just after BEGIN_CKPT. Other scenarios copy them immediately before END_CKPT. This example omits page allocation, byte offsets, lock management and background writes during recovery.</p>`,button('close','Got it','primary'),'Field guide')
 }
@@ -420,6 +423,8 @@ function inspect(p){
     <h3>Log records for ${p}</h3>${logRows||'<p>No durable edits to this page.</p>'}`,actions,'Page inspector')
 }
 function previousLink(r){
+  if(r.type==='CLR')return '<p>T'+r.tx+'’s lastLSN supplied <b>prevLSN '+r.prev+'</b>. UPDATE '+r.undo+'’s prevLSN supplied <b>UndoNxtLSN '+r.undoNxtLSN+'</b>.</p>'+
+    '<p>After this CLR, T'+r.tx+' had lastLSN '+r.lsn+' and UndoNxtLSN '+r.undoNxtLSN+'.</p>'
   if(!r.prev)return ''
   return '<p>When T'+r.tx+' wrote record '+r.lsn+', its lastLSN was '+r.prev+'. It saved that value in this record’s <b>prevLSN</b> field. Analysis can read the number directly here.</p>'
 }
@@ -438,7 +443,7 @@ function entry(lsn){
   const extra=r.type==='END_CKPT'?snapshotDetails(r):r.tx?`<div class="pairs"><span>Transaction <b>T${r.tx}</b></span><span>prevLSN <b>${r.prev||'None'}</b></span>${r.type==='CLR'?'<span>UndoNxtLSN <b>'+(r.undoNxtLSN)+'</b></span>':''}</div>`:''
   const end=r.type==='BEGIN_CKPT'?[...now().log,...now().buffer].find(rec=>rec.begin===lsn):null
   const pointers=[[end?.lsn,'END_CKPT · TT + DPT'],[r.prev,'prevLSN'],[r.undoNxtLSN,'UndoNxtLSN'],[r.begin,'BEGIN checkpoint'],[r.undo,'Reversed update']].filter(([n])=>n).map(([n,label])=>button('row-'+n,label+' · LSN '+n+icon('right',16),'link')).join('')
-  const links=trace.map((s,i)=>[s,i]).filter(([s])=>(s.lsn===lsn&&s.op!=='begin-redo')||s.generated?.includes(lsn))
+  const links=trace.map((s,i)=>[s,i]).filter(([s])=>(s.lsn===lsn&&s.op!=='begin-redo')||s.draft?.lsn===lsn||s.generated?.includes(lsn))
   open('LSN '+lsn+' · '+recordName(r),`<p>${meaning}</p>${extra}${previousLink(r)}${pointers}${links.length?'<h3>Jump to a step</h3>':''}`+links.map(([s,i])=>button('go-'+i,number(i+1)+' · '+phases[s.phase]+' · '+s.title+icon('right',15),'link')).join(''),button('close','Close'),'Log inspector')
 }
 function revisit(i){
@@ -607,6 +612,16 @@ function selectDevice(id){
   const row=(lsn,label)=>button('row-'+lsn,label+icon('right',16),'link')
   const room=['disk','master','snapshot'].includes(id)?'Disk · Persistent':'Memory · Volatile'
   const detail=(title,content,action=button('close','Close'))=>open(title,content,action,room)
+  if(id==='draft'&&f.draft){
+    const r=f.draft
+    detail('Draft CLR '+r.lsn+' · T'+r.tx,
+      '<p><b>prevLSN '+r.prev+'</b> comes from T'+r.tx+'’s lastLSN. It links this CLR to the previous record in the transaction.</p>'+
+      '<p><b>UndoNxtLSN '+(r.undoNxtLSN??'is pending')+'</b> comes from UPDATE '+r.undo+'’s prevLSN. '+
+      (r.undoNxtLSN===0?'Zero ends this transaction’s rollback.':'It tells Undo where to resume after this reversal.')+'</p>'+
+      '<p>This draft is outside the WAL. A crash here leaves the original UPDATE to undo again.</p>'+
+      row(r.prev,'Previous transaction record · '+r.prev)+row(r.undo,'Update being undone · '+r.undo))
+    return
+  }
   if(id.startsWith('merge-')&&f.merge){
     const [,kind,k]=id.split('-')
     const isTT=kind==='tt',name=isTT?'T'+k:'Page '+k

@@ -211,7 +211,7 @@ export function createMotion(board){
       if(!prev.dpt[p])reveal(row,beat(2))
       else changeValue(row?.lastElementChild,prev.dpt[p],beat(2))
     }
-    if(op==='revert'||op==='follow'){
+    if(op==='follow'){
       const row=resolved('#live-tx [data-device="tt-'+f.tx+'"]')
       if(row){
         changeValue(row.querySelector('.last'),prev.tt[f.tx].last,beat(2))
@@ -229,10 +229,51 @@ export function createMotion(board){
       root.querySelectorAll('#wal .added').forEach((row,i)=>reveal(row,when+i*90))
     }
   }
+  // Keep the draft out of both log displays. Animate real WAL fields back
+  // to the transaction table only once the compensating record is saved.
+  function clrCopies(d,prev){
+    if(d?.kind!=='clr'||reduced.matches)return 0
+    const panel=$('decision-view'),lines=panel.querySelectorAll('.clr-route')
+    const flash=el=>[
+      {backgroundColor:'transparent'},{backgroundColor:'var(--flash)',offset:.25},
+      {backgroundColor:'var(--flash)',offset:.8},{backgroundColor:getComputedStyle(el).backgroundColor}
+    ]
+    for(const [i,r] of d.routes.entries()){
+      if(!d.saved&&i!==d.active)continue
+      const line=lines[i],arrow=line.querySelector('i')
+      const t=d.saved?beat(3+i):beat(1)
+      const source=resolved(r.source),target=resolved(r.target)
+      animate(line,flash(line),t-1060,1390)
+      animate(arrow,[{opacity:0,transform:'translateX(-12px)'},{opacity:1,transform:'translateX(8px)',offset:.8},
+        {opacity:1,transform:'translateX(0)'}],t-940,1060,soft)
+      if(!d.saved){
+        reveal(target,t)
+        continue
+      }
+      reveal(line.querySelector('.clr-from b'),beat(2))
+      reveal(line.querySelector('.clr-to b'),t)
+      animate(source,flash(source),t-1060,1100)
+      transfer(source,target,String(r.value),t)
+      changeValue(target,r.old,t,i?'old-nxt':'old-tail')
+      animate(target,flash(target),t,990)
+    }
+    if(!d.saved)return 0
+    const oldTail=prev.log.at(-1).lsn
+    changeValue(resolved('#ram-meta [data-device="buffer"] b'),oldTail,beat(2),'old-register')
+    const pending=$('ram-meta').querySelector('[data-device="work"]').parentElement
+    const old=document.createElement('span')
+    old.className='old-value old-work'
+    old.textContent='ToUndo  '+Object.values(prev.work).sort((a,b)=>b-a).join('  ')
+    place(old,relative(pending))
+    animate(old,[{opacity:1},{opacity:0}],beat(4)-140,160)
+    reveal(pending,beat(4))
+    reveal(panel.querySelector('.decision-result'),beat(4))
+    return beat(4)-beat(2)
+  }
   // Reveal the running minimum/maximum one row at a time. Wait for the
   // final comparison before sending the selected LSN to the WAL.
   function compare(d){
-    if(!d?.rows.length)return 0
+    if(!d?.rows?.length)return 0
     const panel=$('decision-view'),test=d.kind==='test'
     const start=d.next?beat(2)+370:beat(0)
     const gap=test?675:920
@@ -270,7 +311,7 @@ export function createMotion(board){
     if(!target)return
     if(!target.hasAttribute('data-cue'))target.dataset.cue=i+1
     animate(target,[{'--arrived':0},{'--arrived':1}],time-140,180)
-    if(!target.parentElement.classList.contains('line')){
+    if(!target.parentElement.matches('.line,.clr-to div')){
       animate(target,[{backgroundColor:'transparent'},{backgroundColor:'var(--flash)',offset:.27},
         {backgroundColor:'var(--cue-bg)'}],time-120,930)
     }
@@ -298,7 +339,8 @@ export function createMotion(board){
     }
     // Measure the value after its cue has sized the highlighted cell.
     changes(f,prev)
-    return leadIn+(reduced.matches?0:extra)
+    const copies=clrCopies(decision,prev)
+    return leadIn+(reduced.matches?0:extra+copies)
   }
   function finish(){
     for(const a of tracks)a.finish()

@@ -557,6 +557,8 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 .old-value.old-undo{text-align:center;padding-block:2px;color:#69429f}
 .old-value.old-last{text-align:center;padding-block:2px}
 .old-value.old-nxt{text-align:right;color:#69429f}
+.old-value.old-tail{text-align:right}
+.old-value.old-work{display:flex;align-items:center;justify-content:flex-end;white-space:pre;font-size:12px;color:#066652}
 #board #live-tx[data-cue]{padding-left:21px}
 .old-value.old-state,.old-value.old-status{font:600 var(--sz)/1.2 Space,sans-serif;color:var(--text);text-align:right}
 .old-value.old-status{color:var(--amber);text-align:left}
@@ -736,6 +738,19 @@ body{--cue-bg:color-mix(in srgb,var(--accent) 10%,white);--flash:color-mix(in sr
 #workload.deciding #ops-count{margin-left:auto;color:var(--accent)}
 #workload.deciding #schedule svg:last-child{margin-left:0}
 #decision-view{display:flex;flex:1;flex-direction:column;min-width:0}
+.clr-head,.clr-route{display:grid;grid-template-columns:1fr 24px 1fr;align-items:stretch;text-align:center}
+.clr-head{align-items:center;min-height:var(--head);color:var(--muted);font-size:clamp(11px,.95vw,14px);background:#f6f8fa}
+.clr-head span:last-child{grid-column:3}
+.clr-route{flex:1;min-height:51px;border-top:1px solid var(--rule)}
+.clr-route>button{flex-direction:column;justify-content:center;gap:5px;border:0;border-radius:0;height:auto;padding:3px 1px;line-height:1.2;font-size:clamp(11px,.97vw,15px);white-space:normal}
+.clr-route b,.clr-to small,.clr-route i{font:550 var(--sz) Mono,monospace}
+.clr-route i{display:grid;place-items:center;font-size:18px;color:var(--accent)}
+.clr-to small{color:var(--muted)}
+.clr-to b{display:inline-block;color:var(--accent);padding:2px 5px;border-radius:4px}
+.clr-route.current,.clr-route.saved .clr-to{background:var(--cue-bg)}
+.clr-route.pending{color:var(--muted)}
+#board .clr-to b[data-cue]{color:white;background:var(--accent);min-width:4.5ch}
+#board .clr-to b[data-cue]:after{left:-20px}
 .scan-path{display:flex;position:relative;gap:3px;align-items:center;overflow-x:auto;scrollbar-width:thin;height:clamp(30px,4vh,38px);padding-inline:var(--cell);border-bottom:1px solid var(--rule)}
 .scan-path span{flex:none;font-weight:600;font-size:12px;color:var(--muted);margin-right:4px}
 .scan-path button{flex:none;min-width:26px;height:21px;padding-inline:5px;border:0;border-radius:4px;font:500 12px Mono,monospace}
