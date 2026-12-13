@@ -296,7 +296,7 @@ function open(title,content,actions='',eyebrow='ARIES'){
 $('mohan').onclick=()=>{
   open('C. Mohan','<img class="author-photo" alt="Portrait of C. Mohan">'+
     '<p><b>C. Mohan is the main inventor of ARIES.</b> He presented the method in the 1992 paper with Don Haderle, Bruce Lindsay, Hamid Pirahesh and Peter Schwarz.</p>'+
-    '<p>This simulator shows how ARIES uses the write-ahead log to recover committed work and undo unfinished transactions.</p><p>Developed by Wook-Shin Han &amp; Codex</p>'+
+    '<p>This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.</p><p>Developed by Wook-Shin Han &amp; Codex</p>'+
     '<a class="paper" target="_blank" rel="noopener noreferrer" href="https://research.ibm.com/publications/aries-a-transaction-recovery-method-supporting-fine-granularity-locking-and-partial-rollbacks-using-write-ahead-logging">View the paper at IBM Research ↗</a>',
     button('close','Close'),'Main inventor of ARIES')
   modal.querySelector('.author-photo').src=$('portrait').src

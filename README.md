@@ -1,5 +1,7 @@
 # ARIES · 2D Recovery Simulator
 
+This simulator brings to life the ARIES recovery algorithm pioneered by C. Mohan.
+
 **Developed by Wook-Shin Han & Codex**
 
 Open **Basic recovery** and select **See merge →** beside the transaction table. The log says T2 updated C at LSN 40. The checkpoint still has T2 at 20 and no entry for C. Which values should survive restart analysis?
